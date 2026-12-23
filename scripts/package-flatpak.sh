@@ -81,8 +81,9 @@ if sys.argv[4]:
     options.setdefault("build-args", []).append(f"--bind-mount=/run/atelje-vendor={sys.argv[4]}")
 if sys.argv[5] == "1":
     env["CARGO_INCREMENTAL"] = "1"
+    env["CARGO_BUILD_JOBS"] = "4"
     env["CARGO_PROFILE_RELEASE_LTO"] = "false"
-    env["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"] = "256"
+    env["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"] = "16"
     env["CARGO_PROFILE_RELEASE_OPT_LEVEL"] = "2"
     env["CARGO_PROFILE_RELEASE_STRIP"] = "none"
     options["no-debuginfo"] = True

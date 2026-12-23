@@ -52,29 +52,31 @@ impl VramProfile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
-    DynamicDark,
-    DynamicLight,
     #[default]
-    StaticDark,
-    StaticLight,
+    MonoChalk,
+    StudioLight,
+    RoseSilk,
+    NordicSage,
+    DynamicDark,
 }
 
 impl ThemeMode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::DynamicDark => "Dynamic Dark",
-            Self::DynamicLight => "Dynamic Light",
-            Self::StaticDark => "Studio Dark",
-            Self::StaticLight => "Studio Light",
+            Self::MonoChalk => "Mono Chalk",
+            Self::StudioLight => "Light",
+            Self::RoseSilk => "Rose Silk",
+            Self::NordicSage => "Nordic Sage",
+            Self::DynamicDark => "Dynamic",
         }
     }
 
     pub fn is_dark(self) -> bool {
-        matches!(self, Self::DynamicDark | Self::StaticDark)
+        !matches!(self, Self::StudioLight)
     }
 
     pub fn is_dynamic(self) -> bool {
-        matches!(self, Self::DynamicDark | Self::DynamicLight)
+        matches!(self, Self::DynamicDark)
     }
 }
 
@@ -340,7 +342,7 @@ impl Default for Config {
         let gpu = GpuInfo::detect();
         Self {
             vram_profile: VramProfile::recommended_for_vram(gpu.vram_gb),
-            theme_mode: ThemeMode::StaticDark,
+            theme_mode: ThemeMode::MonoChalk,
             window_controls: WindowControlsMode::Auto,
             hotkeys: HotkeyMap::default(),
             recent_folders: Vec::new(),

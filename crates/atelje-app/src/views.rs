@@ -2431,10 +2431,11 @@ impl AteljeApp {
                                     .flex()
                                     .gap(px(4.))
                                     .children([
-                                        ThemeMode::StaticDark,
-                                        ThemeMode::StaticLight,
+                                        ThemeMode::MonoChalk,
+                                        ThemeMode::RoseSilk,
+                                        ThemeMode::NordicSage,
+                                        ThemeMode::StudioLight,
                                         ThemeMode::DynamicDark,
-                                        ThemeMode::DynamicLight,
                                     ].into_iter().map(|m| {
                                         let on = self.config.theme_mode == m;
                                         div()

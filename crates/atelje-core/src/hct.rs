@@ -29,61 +29,127 @@ pub struct M3Scheme {
 }
 
 impl M3Scheme {
+    pub fn mono_chalk() -> Self {
+        Self {
+            seed_rgb: 0xEFEFEF,
+            dark: true,
+            surface_dim: 0x111112,
+            surface: 0x151517,
+            surface_low: 0x1B1B1E,
+            surface_container: 0x212125,
+            surface_high: 0x2A2A2F,
+            surface_highest: 0x35353C,
+            on_surface: 0xF3F3F5,
+            on_surface_variant: 0xA8A8B2,
+            outline_variant: 0x42424A,
+            primary: 0xEFEFEF,
+            on_primary: 0x111112,
+            primary_container: 0x38383E,
+            on_primary_container: 0xFFFFFF,
+            secondary_container: 0x2E2E34,
+            on_secondary_container: 0xF3F3F5,
+            tertiary: 0x82D9AA,
+            on_tertiary: 0x003821,
+            tertiary_container: 0x1D4A35,
+            on_tertiary_container: 0xBFEFD4,
+            error: 0xF2B8B5,
+            error_container: 0x5B2628,
+            on_error_container: 0xFFDADB,
+        }
+    }
+
+    pub fn rose_silk() -> Self {
+        Self {
+            seed_rgb: 0xEFD0C8,
+            dark: true,
+            surface_dim: 0x141315,
+            surface: 0x19171A,
+            surface_low: 0x1E1C20,
+            surface_container: 0x242227,
+            surface_high: 0x2F2C32,
+            surface_highest: 0x3B373F,
+            on_surface: 0xF2EEF0,
+            on_surface_variant: 0xBDB6B9,
+            outline_variant: 0x4A4448,
+            primary: 0xEFD0C8,
+            on_primary: 0x3B201D,
+            primary_container: 0x563B3B,
+            on_primary_container: 0xFBECE9,
+            secondary_container: 0x373036,
+            on_secondary_container: 0xF5EBF0,
+            tertiary: 0x82D9AA,
+            on_tertiary: 0x003821,
+            tertiary_container: 0x254A39,
+            on_tertiary_container: 0xC4F1D7,
+            error: 0xF2B8B5,
+            error_container: 0x5C2B2F,
+            on_error_container: 0xFFDCE0,
+        }
+    }
+
+    pub fn nordic_sage() -> Self {
+        Self {
+            seed_rgb: 0xA6DEC8,
+            dark: true,
+            surface_dim: 0x111312,
+            surface: 0x151817,
+            surface_low: 0x1A1E1C,
+            surface_container: 0x202523,
+            surface_high: 0x29302D,
+            surface_highest: 0x343D39,
+            on_surface: 0xEDF2EF,
+            on_surface_variant: 0xAAB8B1,
+            outline_variant: 0x414C47,
+            primary: 0xA6DEC8,
+            on_primary: 0x0D3326,
+            primary_container: 0x26463A,
+            on_primary_container: 0xCCF2E2,
+            secondary_container: 0x2C3632,
+            on_secondary_container: 0xE2ECE7,
+            tertiary: 0xA6DEC8,
+            on_tertiary: 0x0D3326,
+            tertiary_container: 0x26463A,
+            on_tertiary_container: 0xCCF2E2,
+            error: 0xF2B8B5,
+            error_container: 0x5C282B,
+            on_error_container: 0xFFDAD9,
+        }
+    }
+
+    pub fn studio_light() -> Self {
+        Self {
+            seed_rgb: 0x18181B,
+            dark: false,
+            surface_dim: 0xE8E8EC,
+            surface: 0xF7F7F9,
+            surface_low: 0xF1F1F4,
+            surface_container: 0xEAEAEF,
+            surface_high: 0xE2E2E8,
+            surface_highest: 0xD8D8E0,
+            on_surface: 0x161618,
+            on_surface_variant: 0x565660,
+            outline_variant: 0xC6C6D0,
+            primary: 0x1C1C20,
+            on_primary: 0xFFFFFF,
+            primary_container: 0xDCDCE3,
+            on_primary_container: 0x141417,
+            secondary_container: 0xE4E4EA,
+            on_secondary_container: 0x1C1C20,
+            tertiary: 0x166B44,
+            on_tertiary: 0xFFFFFF,
+            tertiary_container: 0xC4F1D7,
+            on_tertiary_container: 0x053820,
+            error: 0xB3261E,
+            error_container: 0xF9DEDC,
+            on_error_container: 0x410E0B,
+        }
+    }
+
     pub fn warm_default(dark: bool) -> Self {
         if dark {
-            Self {
-                seed_rgb: 0xA8C7FA,
-                dark: true,
-                surface_dim: 0x111114,
-                surface: 0x16161A,
-                surface_low: 0x1B1B20,
-                surface_container: 0x222228,
-                surface_high: 0x2C2C34,
-                surface_highest: 0x373742,
-                on_surface: 0xF2F1F6,
-                on_surface_variant: 0xB4B3BE,
-                outline_variant: 0x444450,
-                primary: 0xA8C7FA,
-                on_primary: 0x062E6F,
-                primary_container: 0x1B4B98,
-                on_primary_container: 0xD8E6FF,
-                secondary_container: 0x333947,
-                on_secondary_container: 0xE0E7F6,
-                tertiary: 0x82D9AA,
-                on_tertiary: 0x003821,
-                tertiary_container: 0x165136,
-                on_tertiary_container: 0xC2F5D8,
-                error: 0xF2B8B5,
-                error_container: 0x7A2727,
-                on_error_container: 0xFFDAD6,
-            }
+            Self::mono_chalk()
         } else {
-            Self {
-                seed_rgb: 0x1A5CC8,
-                dark: false,
-                surface_dim: 0xE8EAF0,
-                surface: 0xF8F9FC,
-                surface_low: 0xF2F4F8,
-                surface_container: 0xECEEF4,
-                surface_high: 0xE4E7F0,
-                surface_highest: 0xDCE0EB,
-                on_surface: 0x18191E,
-                on_surface_variant: 0x525563,
-                outline_variant: 0xC6CAD6,
-                primary: 0x1A5CC8,
-                on_primary: 0xFFFFFF,
-                primary_container: 0xD6E4FF,
-                on_primary_container: 0x062B66,
-                secondary_container: 0xE0E5F0,
-                on_secondary_container: 0x1E2533,
-                tertiary: 0x166B44,
-                on_tertiary: 0xFFFFFF,
-                tertiary_container: 0xC4F1D7,
-                on_tertiary_container: 0x053820,
-                error: 0xB3261E,
-                error_container: 0xF9DEDC,
-                on_error_container: 0x410E0B,
-            }
+            Self::studio_light()
         }
     }
 

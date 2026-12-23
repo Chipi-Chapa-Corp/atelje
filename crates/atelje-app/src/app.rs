@@ -194,7 +194,13 @@ impl AteljeApp {
         let config = Config::load_or_create(&config_path).unwrap_or_default();
         let gpu = GpuInfo::detect();
         let seed_rgb = 0xF2C682;
-        let theme = Theme::from_scheme(M3Scheme::warm_default(config.theme_mode.is_dark()));
+        let theme = Theme::from_scheme(match config.theme_mode {
+            ThemeMode::MonoChalk => M3Scheme::mono_chalk(),
+            ThemeMode::StudioLight => M3Scheme::studio_light(),
+            ThemeMode::RoseSilk => M3Scheme::rose_silk(),
+            ThemeMode::NordicSage => M3Scheme::nordic_sage(),
+            ThemeMode::DynamicDark => M3Scheme::mono_chalk(),
+        });
         let (tx, rx) = mpsc::channel();
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
@@ -280,11 +286,12 @@ impl AteljeApp {
     }
 
     pub fn recompute_theme(&mut self) {
-        let dark = self.config.theme_mode.is_dark();
-        let scheme = if self.config.theme_mode.is_dynamic() {
-            M3Scheme::from_seed_rgb(self.album_seed_rgb, dark)
-        } else {
-            M3Scheme::warm_default(dark)
+        let scheme = match self.config.theme_mode {
+            ThemeMode::MonoChalk => M3Scheme::mono_chalk(),
+            ThemeMode::StudioLight => M3Scheme::studio_light(),
+            ThemeMode::RoseSilk => M3Scheme::rose_silk(),
+            ThemeMode::NordicSage => M3Scheme::nordic_sage(),
+            ThemeMode::DynamicDark => M3Scheme::from_seed_rgb(self.album_seed_rgb, true),
         };
         self.theme = Theme::from_scheme(scheme);
     }

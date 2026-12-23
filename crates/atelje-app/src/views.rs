@@ -1,0 +1,2565 @@
+use atelje_core::{
+    DocScanMode, HotkeyPreset, PhotoDecision, SourceKind, ThemeMode, VramProfile,
+    WindowControlsMode,
+};
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, ClickEvent, Context, FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, SharedString, Window, WindowControlArea, div, img, px, relative,
+};
+
+use crate::app::{AteljeApp, DarkroomTab, FaderKind, GalleryFilter, MaskBrushMode, ViewMode};
+use crate::icons::icon;
+use crate::theme::{self, Theme};
+
+impl Render for AteljeApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let viewport_w = f32::from(window.viewport_size().width).max(960.0);
+
+        div()
+            .id("atelje-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .on_key_up(cx.listener(Self::handle_key_up))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.dragging_reticle || this.dragging_fader.is_some() || this.dragging_split
+                    {
+                        this.dragging_reticle = false;
+                        this.dragging_fader = None;
+                        this.dragging_split = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(t.surface_dim())
+            .text_color(t.on_surface())
+            .child(self.render_header(t, window, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(match self.view {
+                        ViewMode::Gallery => self.render_gallery(t, viewport_w, cx).into_any_element(),
+                        ViewMode::Cull => self.render_cull(t, cx).into_any_element(),
+                        ViewMode::Darkroom => self.render_darkroom(t, cx).into_any_element(),
+                    }),
+            )
+            .when(self.source_menu_open, |el| {
+                el.child(self.render_source_popover(t, cx))
+            })
+            .when(self.settings_open, |el| {
+                el.child(self.render_settings_modal(t, cx))
+            })
+            .when_some(self.toast.clone(), |el, toast| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom(px(18.))
+                        .left_0()
+                        .right_0()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .px(px(16.))
+                                .py(px(8.))
+                                .rounded_full()
+                                .bg(t.surface_highest())
+                                .text_color(t.on_surface())
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .shadow(theme::floating_shadow())
+                                .child(toast.message),
+                        ),
+                )
+            })
+    }
+}
+
+impl AteljeApp {
+    fn render_header(&self, t: Theme, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let show_wc = self.config.window_controls.should_show();
+
+        div()
+            .h(px(48.))
+            .w_full()
+            .px(px(12.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .bg(t.surface_dim())
+            .child(self.render_header_left(t, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .window_control_area(WindowControlArea::Drag)
+                    .when(self.view == ViewMode::Darkroom && !self.split_compare, |el| {
+                        el.child(self.render_darkroom_mode_tabs(t, cx))
+                    }),
+            )
+            .child(self.render_header_right(t, show_wc, cx))
+    }
+
+    fn render_header_left(&self, t: Theme, cx: &mut Context<Self>) -> AnyElement {
+        match self.view {
+            ViewMode::Gallery => {
+                let src_icon = match self.source_kind {
+                    SourceKind::PhoneAdb => "icons/phone.svg",
+                    SourceKind::GooglePhotos => "icons/cloud.svg",
+                    SourceKind::LocalFolder => "icons/folder.svg",
+                };
+                let issues_n = self.count_issues();
+                let kept_n = self.count_kept();
+
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .id("source-picker-btn")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.source_menu_open = !this.source_menu_open;
+                                this.settings_open = false;
+                                if this.source_menu_open {
+                                    this.refresh_adb_devices();
+                                }
+                                cx.notify();
+                            }))
+                            .cursor_pointer()
+                            .h(px(32.))
+                            .px(px(12.))
+                            .rounded_full()
+                            .bg(t.surface_high())
+                            .hover(|s| s.bg(t.surface_highest()))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(icon(src_icon, px(15.), t.on_surface()))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.on_surface())
+                                    .child(self.album_name.clone()),
+                            )
+                            .child(icon("icons/chevron-down.svg", px(13.), t.on_surface_variant())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .child(self.filter_seg(t, GalleryFilter::All, "All".into(), true, false, cx))
+                            .child(self.filter_seg(t, GalleryFilter::Stacks, "Stacks".into(), false, false, cx))
+                            .child(self.filter_seg(
+                                t,
+                                GalleryFilter::Issues,
+                                format!("✦ {issues_n}"),
+                                false,
+                                false,
+                                cx,
+                            ))
+                            .child(self.filter_seg(
+                                t,
+                                GalleryFilter::Kept,
+                                format!("✓ {kept_n}"),
+                                false,
+                                true,
+                                cx,
+                            )),
+                    )
+                    .into_any_element()
+            }
+            ViewMode::Cull => {
+                let stack_pos = format!("Stack {} / {}", self.active_stack_idx + 1, self.stacks.len().max(1));
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(self.back_pill(t, self.album_name.clone(), ViewMode::Gallery, cx))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(t.on_surface_variant())
+                            .child(stack_pos),
+                    )
+                    .into_any_element()
+            }
+            ViewMode::Darkroom => {
+                let can_undo = !self.undo_stack.is_empty();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(self.back_pill(t, "Gallery".into(), ViewMode::Gallery, cx))
+                    .child(
+                        div()
+                            .id("darkroom-undo-btn")
+                            .on_click(cx.listener(|this, _, _, cx| this.undo(cx)))
+                            .cursor_pointer()
+                            .h(px(30.))
+                            .px(px(11.))
+                            .rounded_full()
+                            .bg(t.surface_low())
+                            .hover(|s| s.bg(t.surface_high()))
+                            .opacity(if can_undo { 1.0 } else { 0.45 })
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(icon("icons/undo.svg", px(13.), t.on_surface_variant()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.on_surface_variant())
+                                    .child("Undo"),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn render_darkroom_mode_tabs(&self, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let tabs = [
+            (DarkroomTab::Tone, "icons/sun.svg", "tab-tone"),
+            (DarkroomTab::ColorPick, "icons/pipette.svg", "tab-color"),
+            (DarkroomTab::DoubleExposure, "icons/blend.svg", "tab-double"),
+            (DarkroomTab::CropDoc, "icons/crop.svg", "tab-crop"),
+        ];
+        div()
+            .flex()
+            .items_center()
+            .gap(px(3.))
+            .children(tabs.into_iter().enumerate().map(|(i, (tab, svg_path, id))| {
+                let active = self.darkroom_tab == tab;
+                let mut btn = div()
+                    .id(id)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.darkroom_tab = tab;
+                        cx.notify();
+                    }))
+                    .cursor_pointer()
+                    .w(px(44.))
+                    .h(px(32.))
+                    .flex()
+                    .items_center()
+                    .justify_center();
+
+                btn = if active {
+                    btn.rounded_full().bg(t.primary())
+                } else {
+                    let b = btn.bg(t.surface_low()).hover(|s| s.bg(t.surface_high()));
+                    if i == 0 {
+                        b.rounded_l(px(16.)).rounded_r(px(8.))
+                    } else if i == 3 {
+                        b.rounded_l(px(8.)).rounded_r(px(16.))
+                    } else {
+                        b.rounded(px(8.))
+                    }
+                };
+
+                btn.child(icon(
+                    svg_path,
+                    px(16.),
+                    if active {
+                        t.on_primary()
+                    } else {
+                        t.on_surface_variant()
+                    },
+                ))
+            }))
+    }
+
+    fn render_header_right(&self, t: Theme, show_wc: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let dropped_n = self.count_dropped();
+
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .when(self.view == ViewMode::Gallery && dropped_n > 0, |el| {
+                el.child(
+                    div()
+                        .id("apply-cull-btn")
+                        .on_click(cx.listener(|this, _, _, cx| this.apply_cull_moves(cx)))
+                        .cursor_pointer()
+                        .h(px(32.))
+                        .px(px(12.))
+                        .rounded_full()
+                        .bg(t.error_container())
+                        .hover(|s| s.opacity(0.92))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(icon("icons/trash.svg", px(13.), t.on_error_container()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(t.on_error_container())
+                                .child(format!("Trim {dropped_n}")),
+                        ),
+                )
+            })
+            .when(self.view == ViewMode::Gallery && !self.stacks.is_empty(), |el| {
+                el.child(
+                    div()
+                        .id("start-cull-btn")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let idx = this.hovered_stack.unwrap_or(0);
+                            this.open_cull_at_stack(idx, cx);
+                        }))
+                        .cursor_pointer()
+                        .h(px(32.))
+                        .px(px(14.))
+                        .rounded_full()
+                        .bg(t.primary())
+                        .hover(|s| s.opacity(0.92))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .text_color(t.on_primary())
+                                .child("Cull"),
+                        )
+                        .child(icon("icons/arrow-right.svg", px(13.), t.on_primary())),
+                )
+            })
+            .when(self.view == ViewMode::Darkroom, |el| {
+                el.child(
+                    div()
+                        .id("split-toggle-btn")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.split_compare = !this.split_compare;
+                            cx.notify();
+                        }))
+                        .cursor_pointer()
+                        .w(px(30.))
+                        .h(px(30.))
+                        .rounded_full()
+                        .bg(if self.split_compare {
+                            t.primary_container()
+                        } else {
+                            t.surface_low()
+                        })
+                        .hover(|s| s.bg(t.surface_high()))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(
+                            "icons/split.svg",
+                            px(14.),
+                            if self.split_compare {
+                                t.on_primary_container()
+                            } else {
+                                t.on_surface_variant()
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .id("export-photo-btn")
+                        .on_click(cx.listener(|this, _, _, cx| this.export_darkroom_photo(cx)))
+                        .cursor_pointer()
+                        .h(px(30.))
+                        .px(px(12.))
+                        .rounded_full()
+                        .bg(t.primary())
+                        .hover(|s| s.opacity(0.92))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(icon("icons/export.svg", px(13.), t.on_primary()))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .text_color(t.on_primary())
+                                .child("Export"),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .id("settings-btn")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings_open = !this.settings_open;
+                        this.source_menu_open = false;
+                        cx.notify();
+                    }))
+                    .cursor_pointer()
+                    .w(px(30.))
+                    .h(px(30.))
+                    .rounded_full()
+                    .bg(if self.settings_open {
+                        t.primary_container()
+                    } else {
+                        t.surface_low()
+                    })
+                    .hover(|s| s.bg(t.surface_high()))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(
+                        "icons/settings.svg",
+                        px(15.),
+                        if self.settings_open {
+                            t.on_primary_container()
+                        } else {
+                            t.on_surface_variant()
+                        },
+                    )),
+            )
+            .when(show_wc, |el| {
+                el.child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(t.surface_high()))
+                    .child(
+                        div()
+                            .id("wc-min")
+                            .window_control_area(WindowControlArea::Min)
+                            .on_click(|_, window, _| window.minimize_window())
+                            .cursor_pointer()
+                            .w(px(26.))
+                            .h(px(26.))
+                            .rounded_full()
+                            .bg(t.surface_low())
+                            .hover(|s| s.bg(t.surface_high()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon("icons/win-min.svg", px(11.), t.on_surface_variant())),
+                    )
+                    .child(
+                        div()
+                            .id("wc-max")
+                            .window_control_area(WindowControlArea::Max)
+                            .on_click(|_, window, _| window.zoom_window())
+                            .cursor_pointer()
+                            .w(px(26.))
+                            .h(px(26.))
+                            .rounded_full()
+                            .bg(t.surface_low())
+                            .hover(|s| s.bg(t.surface_high()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon("icons/win-max.svg", px(10.), t.on_surface_variant())),
+                    )
+                    .child(
+                        div()
+                            .id("wc-close")
+                            .window_control_area(WindowControlArea::Close)
+                            .on_click(|_, window, _| window.remove_window())
+                            .cursor_pointer()
+                            .w(px(26.))
+                            .h(px(26.))
+                            .rounded_full()
+                            .bg(t.surface_high())
+                            .hover(|s| s.bg(t.error_container()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon("icons/win-close.svg", px(11.), t.on_surface())),
+                    )
+            })
+    }
+
+    fn back_pill(&self, t: Theme, label: String, target: ViewMode, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("back-nav-pill")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.view = target;
+                this.split_compare = false;
+                cx.notify();
+            }))
+            .cursor_pointer()
+            .h(px(30.))
+            .px(px(11.))
+            .rounded_full()
+            .bg(t.surface_high())
+            .hover(|s| s.bg(t.surface_highest()))
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .child(icon("icons/arrow-left.svg", px(13.), t.on_surface()))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(t.on_surface())
+                    .child(label),
+            )
+    }
+
+    fn filter_seg(
+        &self,
+        t: Theme,
+        filter: GalleryFilter,
+        label: String,
+        is_first: bool,
+        is_last: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let selected = self.filter == filter;
+        let mut el = div()
+            .id(SharedString::from(format!("flt-{filter:?}")))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.filter = filter;
+                cx.notify();
+            }))
+            .cursor_pointer()
+            .h(px(30.))
+            .flex()
+            .items_center()
+            .text_xs()
+            .font_weight(FontWeight::BOLD);
+
+        el = if selected {
+            el.px(px(13.))
+                .rounded_full()
+                .bg(t.primary_container())
+                .text_color(t.on_primary_container())
+        } else {
+            let e = el
+                .px(px(11.))
+                .bg(t.surface_low())
+                .hover(|s| s.bg(t.surface_high()))
+                .text_color(t.on_surface_variant());
+            if is_first {
+                e.rounded_l(px(15.)).rounded_r(px(7.))
+            } else if is_last {
+                e.rounded_l(px(7.)).rounded_r(px(15.))
+            } else {
+                e.rounded(px(7.))
+            }
+        };
+
+        el.child(label)
+    }
+
+    // === SCREEN 1: DENSE JUSTIFIED STACKED GALLERY ===
+    fn render_gallery(&self, t: Theme, viewport_w: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.loading_library {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.))
+                .child(icon("icons/sparkles.svg", px(28.), t.primary()))
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(t.on_surface())
+                        .child("Grouping bursts & inspecting photos…"),
+                )
+                .into_any_element();
+        }
+
+        let visible_stacks = self.filtered_stack_indices();
+        if visible_stacks.is_empty() {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(14.))
+                .child(icon("icons/folder.svg", px(36.), t.primary()))
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(t.on_surface())
+                        .child(if self.photos.is_empty() {
+                            "Open a photo folder or connect your phone"
+                        } else {
+                            "No photos match this filter"
+                        }),
+                )
+                .child(
+                    div()
+                        .id("empty-open-folder")
+                        .on_click(cx.listener(|this, _, _, cx| this.pick_local_folder(cx)))
+                        .cursor_pointer()
+                        .h(px(40.))
+                        .px(px(20.))
+                        .rounded_full()
+                        .bg(t.primary())
+                        .text_color(t.on_primary())
+                        .text_sm()
+                        .font_weight(FontWeight::EXTRA_BOLD)
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(icon("icons/folder.svg", px(16.), t.on_primary()))
+                        .child("Open Folder"),
+                )
+                .into_any_element();
+        }
+
+        // Compute natural-aspect justified rows dynamically for current window width
+        let usable_w = (viewport_w - 20.0).max(600.0);
+        let target_row_h = 225.0f32;
+        let gap = 7.0f32;
+        let mut rows: Vec<(f32, Vec<(usize, f32)>)> = Vec::new();
+        let mut cur_row: Vec<(usize, f32)> = Vec::new();
+        let mut aspect_sum = 0.0f32;
+
+        for &s_idx in &visible_stacks {
+            let stack = &self.stacks[s_idx];
+            let aspect = self.photos[stack.best_idx].aspect;
+            cur_row.push((s_idx, aspect));
+            aspect_sum += aspect;
+
+            let total_gaps = gap * (cur_row.len().saturating_sub(1) as f32);
+            let row_h = (usable_w - total_gaps) / aspect_sum.max(0.5);
+            if row_h <= target_row_h && cur_row.len() >= 3 {
+                rows.push((row_h.clamp(155.0, 265.0), std::mem::take(&mut cur_row)));
+                aspect_sum = 0.0;
+            }
+        }
+        if !cur_row.is_empty() {
+            let total_gaps = gap * (cur_row.len().saturating_sub(1) as f32);
+            let h = ((usable_w - total_gaps) / aspect_sum.max(1.0)).clamp(170.0, 235.0);
+            rows.push((h, cur_row));
+        }
+
+        div()
+            .id("gallery-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .px(px(8.))
+            .pb(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(gap))
+            .children(rows.into_iter().enumerate().map(|(r_idx, (row_h, tiles))| {
+                div()
+                    .id(SharedString::from(format!("row-{r_idx}")))
+                    .flex()
+                    .gap(px(gap))
+                    .h(px(row_h))
+                    .w_full()
+                    .children(tiles.into_iter().map(|(s_idx, aspect)| {
+                        let stack = &self.stacks[s_idx];
+                        let skim_pos = self.skim_frame.get(&s_idx).copied().unwrap_or(0);
+                        let shown_idx = stack
+                            .photo_indices
+                            .get(skim_pos)
+                            .copied()
+                            .unwrap_or(stack.best_idx);
+                        let photo = &self.photos[shown_idx];
+                        let is_hovered = self.hovered_stack == Some(s_idx);
+                        let has_issues = stack
+                            .photo_indices
+                            .iter()
+                            .any(|&i| !self.photos[i].issues.is_empty());
+                        let is_kept = stack
+                            .photo_indices
+                            .iter()
+                            .any(|&i| self.photos[i].decision == PhotoDecision::Kept);
+                        let all_dropped = stack
+                            .photo_indices
+                            .iter()
+                            .all(|&i| self.photos[i].decision == PhotoDecision::Dropped);
+                        let tile_w = row_h * aspect;
+                        let thumb = self.thumbs.get(&shown_idx).cloned();
+                        let stack_len = stack.len();
+
+                        let mut card = div()
+                            .id(SharedString::from(format!("tile-{s_idx}")))
+                            .relative()
+                            .w(px(tile_w))
+                            .h(px(row_h))
+                            .rounded(px(if is_hovered { 12. } else { 15. }))
+                            .overflow_hidden()
+                            .bg(t.surface_container())
+                            .cursor_pointer()
+                            .when(all_dropped, |el| el.opacity(0.35))
+                            .when(is_hovered, |el| el.border_2().border_color(t.primary()))
+                            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                                let changed_hover = this.hovered_stack != Some(s_idx);
+                                this.hovered_stack = Some(s_idx);
+                                if stack_len > 1 {
+                                    // Smooth live skimming across stack frames by horizontal cursor offset
+                                    let x_px = f32::from(ev.position.x);
+                                    let frac = ((x_px / tile_w.max(1.0)).fract()).clamp(0.0, 0.999);
+                                    let idx = ((frac * stack_len as f32) as usize).min(stack_len - 1);
+                                    if this.skim_frame.get(&s_idx).copied() != Some(idx) {
+                                        this.skim_frame.insert(s_idx, idx);
+                                        cx.notify();
+                                        return;
+                                    }
+                                }
+                                if changed_hover {
+                                    cx.notify();
+                                }
+                            }))
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                                if ev.click_count() >= 2 || stack_len == 1 {
+                                    this.open_darkroom(shown_idx, cx);
+                                } else {
+                                    this.open_cull_at_stack(s_idx, cx);
+                                }
+                            }));
+
+                        if let Some(render_img) = thumb {
+                            card = card.child(
+                                img(render_img)
+                                    .size_full()
+                                    .rounded(px(if is_hovered { 12. } else { 15. }))
+                                    .object_fit(ObjectFit::Cover),
+                            );
+                        }
+
+                        // 12-petal M3E scalloped issue badge (top-left)
+                        if has_issues {
+                            card = card.child(
+                                div()
+                                    .absolute()
+                                    .top(px(7.))
+                                    .left(px(7.))
+                                    .w(px(22.))
+                                    .h(px(22.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon("icons/scallop.svg", px(22.), t.primary()))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .child(icon("icons/sparkles.svg", px(11.), t.on_primary())),
+                                    ),
+                            );
+                        }
+
+                        // Stack count / live skim position pill (top-right)
+                        if stack_len > 1 {
+                            card = card.child(
+                                div()
+                                    .absolute()
+                                    .top(px(7.))
+                                    .right(px(7.))
+                                    .h(px(21.))
+                                    .px(px(8.))
+                                    .rounded_full()
+                                    .bg(if is_hovered {
+                                        t.primary()
+                                    } else {
+                                        t.overlay_dark()
+                                    })
+                                    .text_color(if is_hovered {
+                                        t.on_primary()
+                                    } else {
+                                        t.on_surface()
+                                    })
+                                    .text_xs()
+                                    .font_weight(FontWeight::EXTRA_BOLD)
+                                    .flex()
+                                    .items_center()
+                                    .child(if is_hovered {
+                                        format!("{} / {stack_len}", skim_pos + 1)
+                                    } else {
+                                        format!("×{stack_len}")
+                                    }),
+                            );
+                        }
+
+                        // Sage kept checkmark badge (bottom-right)
+                        if is_kept {
+                            card = card.child(
+                                div()
+                                    .absolute()
+                                    .bottom(px(7.))
+                                    .right(px(7.))
+                                    .w(px(22.))
+                                    .h(px(22.))
+                                    .rounded(px(8.))
+                                    .bg(t.tertiary())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon("icons/check.svg", px(13.), t.on_tertiary())),
+                            );
+                        }
+
+                        // Subtle frame dots while skimming a burst stack
+                        if is_hovered && stack_len > 1 {
+                            let dot_count = stack_len.min(9);
+                            let active_dot = (skim_pos * dot_count) / stack_len;
+                            card = card.child(
+                                div()
+                                    .absolute()
+                                    .bottom(px(8.))
+                                    .left_0()
+                                    .right_0()
+                                    .flex()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .px(px(7.))
+                                            .py(px(4.))
+                                            .rounded_full()
+                                            .bg(t.overlay_dark())
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(3.))
+                                            .children((0..dot_count).map(|d| {
+                                                let on = d == active_dot;
+                                                div()
+                                                    .h(px(4.))
+                                                    .w(px(if on { 12. } else { 4. }))
+                                                    .rounded_full()
+                                                    .bg(if on {
+                                                        t.primary()
+                                                    } else {
+                                                        theme::hex_alpha(0xEFE9DF, 0x55)
+                                                    })
+                                            })),
+                                    ),
+                            );
+                        }
+
+                        let _ = photo;
+                        card
+                    }))
+            }))
+            .into_any_element()
+    }
+
+    // === SCREEN 2: CULLING TABLE (INTERACTIVE LOUPE + ASDF TRIAGE) ===
+    fn render_cull(&self, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(stack) = self.stacks.get(self.active_stack_idx) else {
+            return div().size_full().into_any_element();
+        };
+        let active_idx = self.cull_active_photo_idx().unwrap_or(stack.best_idx);
+        let comp_idx = self.cull_compare_photo_idx(stack);
+        let hero_img = self
+            .cull_hero_img
+            .clone()
+            .or_else(|| self.thumbs.get(&active_idx).cloned());
+        let best_loupe = self
+            .cull_best_loupe
+            .clone()
+            .or_else(|| self.thumbs.get(&stack.best_idx).cloned());
+        let comp_loupe = self
+            .cull_comp_loupe
+            .clone()
+            .or_else(|| self.thumbs.get(&comp_idx).cloned());
+        let active_photo = &self.photos[active_idx];
+        let (fx, fy) = self.loupe_focus;
+
+        div()
+            .size_full()
+            .px(px(8.))
+            .pb(px(8.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .gap(px(8.))
+                    .child(
+                        // Hero frame with draggable/clickable focus reticle
+                        div()
+                            .id("cull-hero-pane")
+                            .relative()
+                            .flex_1()
+                            .h_full()
+                            .rounded(px(18.))
+                            .overflow_hidden()
+                            .bg(t.surface_container())
+                            .cursor_crosshair()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                    this.dragging_reticle = true;
+                                    let vp = window.viewport_size();
+                                    let hero_w = (f32::from(vp.width) * 0.62).max(400.0);
+                                    let hero_h = (f32::from(vp.height) - 120.0).max(300.0);
+                                    let u = (f32::from(ev.position.x) - 8.0) / hero_w;
+                                    let v = (f32::from(ev.position.y) - 48.0) / hero_h;
+                                    this.set_loupe_focus(u, v, cx);
+                                }),
+                            )
+                            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                                if this.dragging_reticle {
+                                    let vp = window.viewport_size();
+                                    let hero_w = (f32::from(vp.width) * 0.62).max(400.0);
+                                    let hero_h = (f32::from(vp.height) - 120.0).max(300.0);
+                                    let u = (f32::from(ev.position.x) - 8.0) / hero_w;
+                                    let v = (f32::from(ev.position.y) - 48.0) / hero_h;
+                                    this.set_loupe_focus(u, v, cx);
+                                }
+                            }))
+                            .when_some(hero_img, |el, im| {
+                                el.child(img(im).size_full().rounded(px(18.)).object_fit(ObjectFit::Cover))
+                            })
+                            .child(
+                                // Interactive focus reticle box + zoom pill
+                                div()
+                                    .absolute()
+                                    .left(relative((fx - 0.06).clamp(0.02, 0.86)))
+                                    .top(relative((fy - 0.08).clamp(0.02, 0.80)))
+                                    .w(px(96.))
+                                    .h(px(96.))
+                                    .rounded(px(16.))
+                                    .border_2()
+                                    .border_color(t.primary())
+                                    .child(
+                                        div()
+                                            .id("loupe-zoom-pill")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cycle_loupe_zoom(cx);
+                                            }))
+                                            .cursor_pointer()
+                                            .absolute()
+                                            .right(px(-2.))
+                                            .bottom(px(-24.))
+                                            .px(px(7.))
+                                            .py(px(2.))
+                                            .rounded_full()
+                                            .bg(t.primary())
+                                            .text_color(t.on_primary())
+                                            .text_xs()
+                                            .font_weight(FontWeight::EXTRA_BOLD)
+                                            .child(format!("{}×", self.loupe_zoom as u32)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(10.))
+                                    .left(px(10.))
+                                    .h(px(26.))
+                                    .px(px(11.))
+                                    .rounded_full()
+                                    .bg(match active_photo.decision {
+                                        PhotoDecision::Kept => t.tertiary_container(),
+                                        PhotoDecision::Dropped => t.error_container(),
+                                        PhotoDecision::Undecided => t.overlay_dark(),
+                                    })
+                                    .text_color(match active_photo.decision {
+                                        PhotoDecision::Kept => t.on_tertiary_container(),
+                                        PhotoDecision::Dropped => t.on_error_container(),
+                                        PhotoDecision::Undecided => t.on_surface(),
+                                    })
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(format!(
+                                        "{} · {}/{}",
+                                        if active_idx == stack.best_idx {
+                                            "★ Best"
+                                        } else {
+                                            "Frame"
+                                        },
+                                        self.active_frame_pos + 1,
+                                        stack.len()
+                                    )),
+                            ),
+                    )
+                    .child(
+                        // Right synchronized 1:1 / 2:1 / 4:1 comparison loupes
+                        div()
+                            .w(px(410.))
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(self.render_loupe_card(
+                                t,
+                                best_loupe,
+                                format!("#1 Best · {:.0}%", self.photos[stack.best_idx].quality_score * 100.0),
+                                true,
+                                cx,
+                            ))
+                            .child(self.render_loupe_card(
+                                t,
+                                comp_loupe,
+                                format!(
+                                    "Compare · {:.0}%",
+                                    self.photos[comp_idx].quality_score * 100.0
+                                ),
+                                self.photos[comp_idx].decision == PhotoDecision::Kept,
+                                cx,
+                            )),
+                    ),
+            )
+            .child(
+                // Single-level bottom filmstrip + icon-driven triage bar (ASDF)
+                div()
+                    .h(px(54.))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .id("cull-strip")
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_x_scroll()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .children(stack.photo_indices.iter().enumerate().map(|(pos, &p_idx)| {
+                                let p = &self.photos[p_idx];
+                                let cur = pos == self.active_frame_pos;
+                                let thumb = self.thumbs.get(&p_idx).cloned();
+                                let mut th = div()
+                                    .id(SharedString::from(format!("strip-{p_idx}")))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.active_frame_pos = pos;
+                                        this.refresh_cull_loupes(cx);
+                                        cx.notify();
+                                    }))
+                                    .cursor_pointer()
+                                    .relative()
+                                    .flex_shrink_0()
+                                    .w(px(if cur { 50. } else { 42. }))
+                                    .h(px(if cur { 50. } else { 42. }))
+                                    .rounded(px(if cur { 13. } else { 10. }))
+                                    .overflow_hidden()
+                                    .bg(t.surface_container())
+                                    .when(cur, |el| el.border_2().border_color(t.primary()))
+                                    .when(p.decision == PhotoDecision::Dropped, |el| el.opacity(0.3));
+
+                                if let Some(im) = thumb {
+                                    th = th.child(
+                                        img(im)
+                                            .size_full()
+                                            .rounded(px(if cur { 13. } else { 10. }))
+                                            .object_fit(ObjectFit::Cover),
+                                    );
+                                }
+                                if p.decision != PhotoDecision::Undecided {
+                                    th = th.child(
+                                        div()
+                                            .absolute()
+                                            .bottom_0()
+                                            .left_0()
+                                            .right_0()
+                                            .h(px(4.))
+                                            .bg(if p.decision == PhotoDecision::Kept {
+                                                t.tertiary()
+                                            } else {
+                                                t.error()
+                                            }),
+                                    );
+                                }
+                                th
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .id("cull-keep-btn")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_decision(active_idx, PhotoDecision::Kept, cx);
+                                    }))
+                                    .cursor_pointer()
+                                    .h(px(38.))
+                                    .px(px(15.))
+                                    .rounded_full()
+                                    .bg(t.tertiary_container())
+                                    .hover(|s| s.opacity(0.92))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(icon("icons/check.svg", px(14.), t.on_tertiary_container()))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::EXTRA_BOLD)
+                                            .text_color(t.on_tertiary_container())
+                                            .child("Keep"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("cull-drop-btn")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_decision(active_idx, PhotoDecision::Dropped, cx);
+                                    }))
+                                    .cursor_pointer()
+                                    .w(px(38.))
+                                    .h(px(38.))
+                                    .rounded(px(13.))
+                                    .bg(t.error_container())
+                                    .hover(|s| s.opacity(0.92))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon("icons/x.svg", px(14.), t.on_error_container())),
+                            )
+                            .child(
+                                div()
+                                    .id("cull-edit-btn")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_darkroom(active_idx, cx);
+                                    }))
+                                    .cursor_pointer()
+                                    .w(px(38.))
+                                    .h(px(38.))
+                                    .rounded_full()
+                                    .bg(t.surface_high())
+                                    .hover(|s| s.bg(t.surface_highest()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon("icons/edit.svg", px(14.), t.on_surface())),
+                            )
+                            .child(
+                                div()
+                                    .id("cull-next-btn")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.step_cull_stack(1, cx);
+                                    }))
+                                    .cursor_pointer()
+                                    .h(px(38.))
+                                    .px(px(15.))
+                                    .rounded_full()
+                                    .bg(t.primary())
+                                    .hover(|s| s.opacity(0.92))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::EXTRA_BOLD)
+                                            .text_color(t.on_primary())
+                                            .child("Next"),
+                                    )
+                                    .child(icon("icons/arrow-right.svg", px(13.), t.on_primary())),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_loupe_card(
+        &self,
+        t: Theme,
+        image: Option<std::sync::Arc<gpui::RenderImage>>,
+        label: String,
+        positive: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(SharedString::from(format!("loupe-{label}")))
+            .on_click(cx.listener(|this, _, _, cx| this.cycle_loupe_zoom(cx)))
+            .cursor_pointer()
+            .relative()
+            .flex_1()
+            .w_full()
+            .rounded(px(16.))
+            .overflow_hidden()
+            .bg(t.surface_container())
+            .when_some(image, |el, im| {
+                el.child(img(im).size_full().rounded(px(16.)).object_fit(ObjectFit::Cover))
+            })
+            .child(
+                div()
+                    .absolute()
+                    .top(px(8.))
+                    .left(px(8.))
+                    .h(px(24.))
+                    .px(px(10.))
+                    .rounded_full()
+                    .bg(if positive {
+                        t.tertiary_container()
+                    } else {
+                        t.overlay_dark()
+                    })
+                    .text_color(if positive {
+                        t.on_tertiary_container()
+                    } else {
+                        t.on_surface()
+                    })
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .flex()
+                    .items_center()
+                    .child(label),
+            )
+    }
+
+    // === SCREEN 3 & 4: DARKROOM (0 NESTED BOXES) + FULLSCREEN SPLIT COMPARE ===
+    fn render_darkroom(&self, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(photo_idx) = self.darkroom_photo_idx else {
+            return div().size_full().into_any_element();
+        };
+        if self.split_compare {
+            return self.render_split_compare(t, cx).into_any_element();
+        }
+
+        let photo = &self.photos[photo_idx];
+        let has_mask = photo.recipe.active_mask.is_some();
+        let mask_inverted = photo
+            .recipe
+            .active_mask
+            .as_ref()
+            .is_some_and(|m| m.inverted);
+        let stage_img = self
+            .darkroom_edited
+            .clone()
+            .or_else(|| self.darkroom_original.clone());
+
+        div()
+            .size_full()
+            .px(px(10.))
+            .pb(px(10.))
+            .flex()
+            .gap(px(10.))
+            .when(!self.panel_hidden, |el| {
+                el.child(
+                    // Single-level control column directly on surface_dim (ZERO nested wrapper boxes!)
+                    div()
+                        .w(px(222.))
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .when(has_mask, |col| {
+                            // Honest live silhouette mask chip (updates when painted/inverted!)
+                            col.child(
+                                div()
+                                    .h(px(34.))
+                                    .px(px(8.))
+                                    .rounded_full()
+                                    .bg(t.primary_container())
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .when_some(self.mask_silhouette.clone(), |el, sil| {
+                                                el.child(
+                                                    div()
+                                                        .w(px(20.))
+                                                        .h(px(20.))
+                                                        .rounded(px(6.))
+                                                        .overflow_hidden()
+                                                        .child(img(sil).size_full()),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(t.on_primary_container())
+                                                    .child(if mask_inverted {
+                                                        "Mask 1 · Inv"
+                                                    } else {
+                                                        "Mask 1"
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("clear-mask-btn")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.clear_active_mask(cx);
+                                            }))
+                                            .cursor_pointer()
+                                            .w(px(22.))
+                                            .h(px(22.))
+                                            .rounded_full()
+                                            .bg(theme::hex_alpha(0x000000, 0x38))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icon("icons/x.svg", px(11.), t.on_primary_container())),
+                                    ),
+                            )
+                        })
+                        .child(match self.darkroom_tab {
+                            DarkroomTab::Tone => self.render_tone_panel(t, photo_idx, cx).into_any_element(),
+                            DarkroomTab::ColorPick => self.render_color_pick_panel(t, photo_idx, cx).into_any_element(),
+                            DarkroomTab::DoubleExposure => self.render_double_exp_panel(t, photo_idx, cx).into_any_element(),
+                            DarkroomTab::CropDoc => self.render_crop_doc_panel(t, photo_idx, cx).into_any_element(),
+                        }),
+                )
+            })
+            .child(
+                // Large clean photo stage (~82% of window)
+                div()
+                    .id("darkroom-photo-stage")
+                    .relative()
+                    .flex_1()
+                    .h_full()
+                    .rounded(px(18.))
+                    .overflow_hidden()
+                    .bg(t.surface_container())
+                    .cursor_crosshair()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                            let vp = window.viewport_size();
+                            let left_offset = if this.panel_hidden { 10.0 } else { 242.0 };
+                            let stage_w = (f32::from(vp.width) - left_offset - 10.0).max(300.0);
+                            let stage_h = (f32::from(vp.height) - 58.0).max(300.0);
+                            let u = (f32::from(ev.position.x) - left_offset) / stage_w;
+                            let v = (f32::from(ev.position.y) - 48.0) / stage_h;
+                            this.handle_stage_click(u, v, cx);
+                        }),
+                    )
+                    .when_some(stage_img, |el, im| {
+                        el.child(img(im).size_full().rounded(px(18.)).object_fit(ObjectFit::Contain))
+                    })
+                    .when(has_mask, |el| {
+                        // Object-only floating M3E Split Button + Mask/Brush/Invert (ZERO duplicate controls!)
+                        el.child(
+                            div()
+                                .absolute()
+                                .left(px(12.))
+                                .bottom(px(12.))
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(2.))
+                                        .shadow(theme::floating_shadow())
+                                        .rounded_full()
+                                        .child(
+                                            div()
+                                                .id("ctx-erase-lead")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if !this.erase_busy {
+                                                        this.run_erase_object(cx);
+                                                    }
+                                                }))
+                                                .cursor_pointer()
+                                                .h(px(38.))
+                                                .px(px(16.))
+                                                .rounded_l_full()
+                                                .rounded_r(px(6.))
+                                                .bg(t.primary())
+                                                .hover(|s| s.opacity(0.92))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .child(icon("icons/sparkles.svg", px(14.), t.on_primary()))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::EXTRA_BOLD)
+                                                        .text_color(t.on_primary())
+                                                        .child(if self.erase_busy { "Erasing…" } else { "Erase" }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("ctx-erase-tail")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.erase_menu_open = !this.erase_menu_open;
+                                                    cx.notify();
+                                                }))
+                                                .cursor_pointer()
+                                                .h(px(38.))
+                                                .w(px(30.))
+                                                .rounded_l(px(6.))
+                                                .rounded_r_full()
+                                                .bg(t.primary())
+                                                .hover(|s| s.opacity(0.92))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(icon("icons/chevron-down.svg", px(12.), t.on_primary())),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .h(px(38.))
+                                        .p(px(3.))
+                                        .rounded_full()
+                                        .bg(t.surface_high())
+                                        .shadow(theme::floating_shadow())
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.))
+                                        .child(
+                                            div()
+                                                .id("ctx-brush-toggle")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.mask_brush_mode = match this.mask_brush_mode {
+                                                        MaskBrushMode::ClickSegment => MaskBrushMode::PaintAdd,
+                                                        MaskBrushMode::PaintAdd => MaskBrushMode::PaintSubtract,
+                                                        MaskBrushMode::PaintSubtract => MaskBrushMode::ClickSegment,
+                                                    };
+                                                    cx.notify();
+                                                }))
+                                                .cursor_pointer()
+                                                .h(px(32.))
+                                                .px(px(12.))
+                                                .rounded_full()
+                                                .bg(if self.mask_brush_mode != MaskBrushMode::ClickSegment {
+                                                    t.secondary_container()
+                                                } else {
+                                                    t.surface_high()
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.))
+                                                .child(icon("icons/brush.svg", px(13.), t.on_surface()))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(t.on_surface())
+                                                        .child(match self.mask_brush_mode {
+                                                            MaskBrushMode::ClickSegment => "Brush",
+                                                            MaskBrushMode::PaintAdd => "Brush +",
+                                                            MaskBrushMode::PaintSubtract => "Brush −",
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("ctx-invert-btn")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.invert_active_mask(cx);
+                                                }))
+                                                .cursor_pointer()
+                                                .h(px(32.))
+                                                .px(px(12.))
+                                                .rounded_full()
+                                                .hover(|s| s.bg(t.surface_highest()))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.))
+                                                .child(icon("icons/invert.svg", px(13.), t.on_surface()))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(t.on_surface())
+                                                        .child("Invert"),
+                                                ),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when(self.erase_menu_open, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .left(px(12.))
+                                .bottom(px(56.))
+                                .p(px(6.))
+                                .rounded(px(16.))
+                                .bg(t.surface_high())
+                                .shadow(theme::floating_shadow())
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .id("ctx-unblur-opt")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.run_local_unblur(cx);
+                                        }))
+                                        .cursor_pointer()
+                                        .h(px(34.))
+                                        .px(px(12.))
+                                        .rounded_full()
+                                        .hover(|s| s.bg(t.surface_highest()))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.))
+                                        .child(icon("icons/detail.svg", px(14.), t.primary()))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(t.on_surface())
+                                                .child("Unblur masked area"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("ctx-toggle-tint")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_mask_overlay = !this.show_mask_overlay;
+                                            this.erase_menu_open = false;
+                                            this.schedule_darkroom_render(cx);
+                                        }))
+                                        .cursor_pointer()
+                                        .h(px(34.))
+                                        .px(px(12.))
+                                        .rounded_full()
+                                        .hover(|s| s.bg(t.surface_highest()))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.))
+                                        .child(icon("icons/mask.svg", px(14.), t.on_surface_variant()))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(t.on_surface())
+                                                .child(if self.show_mask_overlay {
+                                                    "Hide mask overlay"
+                                                } else {
+                                                    "Show mask overlay"
+                                                }),
+                                        ),
+                                ),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_tone_panel(&self, t: Theme, photo_idx: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let photo = &self.photos[photo_idx];
+        let tone = &photo.recipe.tone;
+
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(self.render_fader(
+                t,
+                FaderKind::Shadows,
+                "icons/shadows.svg",
+                "Shadows",
+                format!("{:+.0}", tone.shadows),
+                (tone.shadows + 100.0) / 200.0,
+                tone.shadows.abs() > 0.5,
+                cx,
+            ))
+            .child(self.render_fader(
+                t,
+                FaderKind::Highlights,
+                "icons/highlights.svg",
+                "Highlights",
+                format!("{:+.0}", tone.highlights),
+                (tone.highlights + 100.0) / 200.0,
+                tone.highlights.abs() > 0.5,
+                cx,
+            ))
+            .child(self.render_fader(
+                t,
+                FaderKind::Dehaze,
+                "icons/dehaze.svg",
+                "Dehaze",
+                format!("{:.0}", tone.dehaze),
+                tone.dehaze / 100.0,
+                tone.dehaze > 0.5,
+                cx,
+            ))
+            .child(self.render_fader(
+                t,
+                FaderKind::Denoise,
+                "icons/denoise.svg",
+                "Denoise",
+                format!("{:.0}", tone.denoise),
+                tone.denoise / 100.0,
+                tone.denoise > 0.5,
+                cx,
+            ))
+            .child(self.render_fader(
+                t,
+                FaderKind::Detail,
+                "icons/detail.svg",
+                "Detail",
+                format!("{:.0}", tone.detail),
+                tone.detail / 100.0,
+                tone.detail > 0.5,
+                cx,
+            ))
+            .child(self.render_fader(
+                t,
+                FaderKind::Vibrance,
+                "icons/vibrance.svg",
+                "Vibrance",
+                format!("{:+.0}", tone.vibrance),
+                (tone.vibrance + 100.0) / 200.0,
+                tone.vibrance.abs() > 0.5,
+                cx,
+            ))
+            .child(div().flex_1())
+            .children(photo.issues.iter().enumerate().map(|(i, issue)| {
+                let ico = match issue.kind {
+                    atelje_core::IssueKind::Straighten { .. } => "icons/straighten.svg",
+                    atelje_core::IssueKind::DocumentScan => "icons/document.svg",
+                    _ => "icons/sparkles.svg",
+                };
+                // M3E Assist Pills directly on surface_dim (NO nested wrapper box!)
+                div()
+                    .id(SharedString::from(format!("assist-{i}")))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.apply_issue_fix(i, cx);
+                    }))
+                    .cursor_pointer()
+                    .h(px(36.))
+                    .px(px(13.))
+                    .rounded_full()
+                    .bg(t.surface_container())
+                    .hover(|s| s.bg(t.surface_high()))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(icon(ico, px(14.), t.primary()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.primary())
+                                    .child(issue.label.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.on_surface_variant())
+                            .child(issue.detail.clone()),
+                    )
+            }))
+    }
+
+    fn render_color_pick_panel(&self, t: Theme, photo_idx: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let cp = &self.photos[photo_idx].recipe.color_pick;
+        let enabled = cp.enabled;
+        let hues = cp.picked_hues.clone();
+        let tol_norm = ((cp.tolerance_deg - 6.0) / 64.0).clamp(0.0, 1.0);
+
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .id("color-pick-toggle")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.photos[photo_idx].recipe.color_pick.enabled = !enabled;
+                        this.schedule_darkroom_render(cx);
+                    }))
+                    .cursor_pointer()
+                    .h(px(38.))
+                    .px(px(14.))
+                    .rounded_full()
+                    .bg(if enabled { t.primary() } else { t.surface_low() })
+                    .text_color(if enabled { t.on_primary() } else { t.on_surface() })
+                    .text_xs()
+                    .font_weight(FontWeight::EXTRA_BOLD)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child("Selective B&W")
+                    .child(if enabled { "On" } else { "Off" }),
+            )
+            .child(self.render_fader(
+                t,
+                FaderKind::ColorTolerance,
+                "icons/pipette.svg",
+                "Range",
+                format!("±{:.0}°", cp.tolerance_deg),
+                tol_norm,
+                enabled,
+                cx,
+            ))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(t.on_surface_variant())
+                    .px(px(4.))
+                    .child("Click any color on the photo to keep it vivid while everything else turns B&W."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .children(hues.into_iter().enumerate().map(|(i, hue)| {
+                        let rgb = atelje_core::hsl_to_u32(hue, 0.78, 0.54);
+                        div()
+                            .id(SharedString::from(format!("hue-{i}")))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let list = &mut this.photos[photo_idx].recipe.color_pick.picked_hues;
+                                if i < list.len() {
+                                    list.remove(i);
+                                }
+                                this.schedule_darkroom_render(cx);
+                            }))
+                            .cursor_pointer()
+                            .h(px(28.))
+                            .px(px(9.))
+                            .rounded_full()
+                            .bg(t.surface_container())
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().w(px(14.)).h(px(14.)).rounded_full().bg(theme::hex(rgb)))
+                            .child(icon("icons/x.svg", px(10.), t.on_surface_variant()))
+                    })),
+            )
+    }
+
+    fn render_double_exp_panel(&self, t: Theme, photo_idx: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let de = &self.photos[photo_idx].recipe.double_exp;
+        let has_ov = de.overlay_path.is_some();
+        let blend_label = de.blend.label();
+        let opacity = de.opacity;
+
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .id("double-exp-blend")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let b = this.photos[photo_idx].recipe.double_exp.blend;
+                        this.photos[photo_idx].recipe.double_exp.blend = b.next();
+                        this.schedule_darkroom_render(cx);
+                    }))
+                    .cursor_pointer()
+                    .h(px(36.))
+                    .px(px(13.))
+                    .rounded_full()
+                    .bg(t.surface_container())
+                    .hover(|s| s.bg(t.surface_high()))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(icon("icons/blend.svg", px(15.), t.primary()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.on_surface())
+                                    .child("Blend"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(t.primary())
+                            .child(blend_label),
+                    ),
+            )
+            .child(self.render_fader(
+                t,
+                FaderKind::DoubleOpacity,
+                "icons/layers.svg",
+                "Opacity",
+                format!("{:.0}%", opacity * 100.0),
+                opacity,
+                has_ov,
+                cx,
+            ))
+            .when(has_ov, |el| {
+                el.child(
+                    div()
+                        .id("clear-double-exp")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.photos[photo_idx].recipe.double_exp.overlay_path = None;
+                            this.schedule_darkroom_render(cx);
+                        }))
+                        .cursor_pointer()
+                        .h(px(32.))
+                        .px(px(12.))
+                        .rounded_full()
+                        .bg(t.error_container())
+                        .text_color(t.on_error_container())
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child("Clear second exposure"),
+                )
+            })
+            .child(
+                div()
+                    .id("double-exp-picker")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .children(self.photos.iter().enumerate().take(18).map(|(idx, p)| {
+                        let selected = de.overlay_path.as_ref() == Some(&p.path);
+                        let p_path = p.path.clone();
+                        let thumb = self.thumbs.get(&idx).cloned();
+                        let mut item = div()
+                            .id(SharedString::from(format!("de-pick-{idx}")))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.photos[photo_idx].recipe.double_exp.overlay_path =
+                                    Some(p_path.clone());
+                                this.schedule_darkroom_render(cx);
+                            }))
+                            .cursor_pointer()
+                            .w(px(66.))
+                            .h(px(66.))
+                            .rounded(px(12.))
+                            .overflow_hidden()
+                            .bg(t.surface_container())
+                            .when(selected, |el| el.border_2().border_color(t.primary()));
+                        if let Some(im) = thumb {
+                            item = item.child(img(im).size_full().object_fit(ObjectFit::Cover));
+                        }
+                        item
+                    })),
+            )
+    }
+
+    fn render_crop_doc_panel(&self, t: Theme, photo_idx: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let cd = &self.photos[photo_idx].recipe.crop_doc;
+        let rot = cd.rotation_deg;
+        let doc_mode = cd.doc_scan;
+
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(self.render_fader(
+                t,
+                FaderKind::Rotation,
+                "icons/straighten.svg",
+                "Horizon",
+                format!("{:+.1}°", rot),
+                (rot + 15.0) / 30.0,
+                rot.abs() >= 0.05,
+                cx,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(3.))
+                    .children([DocScanMode::Off, DocScanMode::Color, DocScanMode::BlackWhite].into_iter().enumerate().map(|(i, m)| {
+                        let on = doc_mode == m;
+                        let mut b = div()
+                            .id(SharedString::from(format!("doc-{m:?}")))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.photos[photo_idx].recipe.crop_doc.doc_scan = m;
+                                this.schedule_darkroom_render(cx);
+                            }))
+                            .cursor_pointer()
+                            .flex_1()
+                            .h(px(36.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD);
+                        b = if on {
+                            b.rounded_full().bg(t.primary()).text_color(t.on_primary())
+                        } else {
+                            let e = b
+                                .bg(t.surface_low())
+                                .hover(|s| s.bg(t.surface_high()))
+                                .text_color(t.on_surface_variant());
+                            if i == 0 {
+                                e.rounded_l(px(16.)).rounded_r(px(8.))
+                            } else if i == 2 {
+                                e.rounded_l(px(8.)).rounded_r(px(16.))
+                            } else {
+                                e.rounded(px(8.))
+                            }
+                        };
+                        b.child(m.label())
+                    })),
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_fader(
+        &self,
+        t: Theme,
+        kind: FaderKind,
+        icon_path: &'static str,
+        label: &'static str,
+        value_text: String,
+        norm: f32,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let pct = norm.clamp(0.0, 1.0);
+        let fader_w = 222.0f32;
+
+        div()
+            .id(SharedString::from(format!("fader-{kind:?}")))
+            .relative()
+            .h(px(36.))
+            .w_full()
+            .rounded(px(14.))
+            .bg(t.surface_low())
+            .overflow_hidden()
+            .cursor_ew_resize()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    if ev.click_count >= 2 {
+                        this.reset_fader(kind, cx);
+                        return;
+                    }
+                    this.dragging_fader = Some(kind);
+                    let x = (f32::from(ev.position.x) - 10.0).clamp(0.0, fader_w);
+                    this.set_fader_normalized(kind, x / fader_w, true, cx);
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                if this.dragging_fader == Some(kind) {
+                    let x = (f32::from(ev.position.x) - 10.0).clamp(0.0, fader_w);
+                    this.set_fader_normalized(kind, x / fader_w, false, cx);
+                }
+            }))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .w(relative(pct))
+                    .rounded_l(px(14.))
+                    .rounded_r(px(4.))
+                    .bg(if active {
+                        t.primary_container()
+                    } else {
+                        t.surface_high()
+                    }),
+            )
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .px(px(11.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(icon(
+                                icon_path,
+                                px(15.),
+                                if active {
+                                    t.on_primary_container()
+                                } else {
+                                    t.on_surface_variant()
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if active {
+                                        t.on_primary_container()
+                                    } else {
+                                        t.on_surface()
+                                    })
+                                    .child(label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(if active {
+                                t.on_primary_container()
+                            } else {
+                                t.on_surface_variant()
+                            })
+                            .child(value_text),
+                    ),
+            )
+    }
+
+    fn render_split_compare(&self, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let before = self.darkroom_original.clone();
+        let after = self.darkroom_edited.clone().or_else(|| before.clone());
+        let pos = self.split_pos.clamp(0.05, 0.95);
+
+        div()
+            .size_full()
+            .px(px(10.))
+            .pb(px(10.))
+            .child(
+                div()
+                    .id("split-compare-stage")
+                    .relative()
+                    .size_full()
+                    .rounded(px(18.))
+                    .overflow_hidden()
+                    .bg(t.surface_container())
+                    .cursor_ew_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                            this.dragging_split = true;
+                            let w = (f32::from(window.viewport_size().width) - 20.0).max(200.0);
+                            this.split_pos = ((f32::from(ev.position.x) - 10.0) / w).clamp(0.05, 0.95);
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                        if this.dragging_split {
+                            let w = (f32::from(window.viewport_size().width) - 20.0).max(200.0);
+                            this.split_pos = ((f32::from(ev.position.x) - 10.0) / w).clamp(0.05, 0.95);
+                            cx.notify();
+                        }
+                    }))
+                    .when_some(after, |el, im| {
+                        el.child(img(im).size_full().object_fit(ObjectFit::Cover))
+                    })
+                    .when_some(before, |el, im| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left_0()
+                                .w(relative(pos))
+                                .overflow_hidden()
+                                .child(img(im).size_full().object_fit(ObjectFit::Cover)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left(relative(pos))
+                            .w(px(3.))
+                            .bg(t.primary())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w(px(32.))
+                                    .h(px(46.))
+                                    .rounded_full()
+                                    .bg(t.primary())
+                                    .text_color(t.on_primary())
+                                    .text_xs()
+                                    .font_weight(FontWeight::EXTRA_BOLD)
+                                    .shadow(theme::floating_shadow())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child("↔"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(12.))
+                            .left(px(12.))
+                            .h(px(28.))
+                            .px(px(12.))
+                            .rounded_full()
+                            .bg(t.surface_high())
+                            .text_color(t.on_surface())
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .flex()
+                            .items_center()
+                            .child("Before"),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(12.))
+                            .right(px(12.))
+                            .h(px(28.))
+                            .px(px(12.))
+                            .rounded_full()
+                            .bg(t.tertiary_container())
+                            .text_color(t.on_tertiary_container())
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .flex()
+                            .items_center()
+                            .child("After"),
+                    ),
+            )
+    }
+
+    // === SOURCE / ALBUM POPOVER ===
+    fn render_source_popover(&self, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let adb_rows: Vec<(String, String, String)> = self
+            .adb_devices
+            .iter()
+            .flat_map(|dev| {
+                dev.albums
+                    .iter()
+                    .take(4)
+                    .map(|alb| (dev.serial.clone(), dev.model.clone(), alb.clone()))
+            })
+            .collect();
+        let recent_rows: Vec<(usize, String, std::path::PathBuf)> = self
+            .config
+            .recent_folders
+            .iter()
+            .take(5)
+            .enumerate()
+            .map(|(i, folder)| {
+                let name = folder
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Folder")
+                    .to_string();
+                (i, name, folder.clone())
+            })
+            .collect();
+
+        div()
+            .id("source-popover-backdrop")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.source_menu_open = false;
+                cx.notify();
+            }))
+            .absolute()
+            .inset_0()
+            .child(
+                div()
+                    .id("source-popover")
+                    .on_click(|_, _, _| {})
+                    .absolute()
+                    .top(px(50.))
+                    .left(px(12.))
+                    .w(px(300.))
+                    .p(px(12.))
+                    .rounded(px(22.))
+                    .bg(t.surface_container())
+                    .shadow(theme::dialog_shadow())
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .id("pop-open-folder")
+                            .on_click(cx.listener(|this, _, _, cx| this.pick_local_folder(cx)))
+                            .cursor_pointer()
+                            .h(px(38.))
+                            .px(px(14.))
+                            .rounded_full()
+                            .bg(t.primary())
+                            .text_color(t.on_primary())
+                            .text_xs()
+                            .font_weight(FontWeight::EXTRA_BOLD)
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon("icons/folder.svg", px(15.), t.on_primary()))
+                            .child("Open local folder…"),
+                    )
+                    .children(adb_rows.into_iter().map(|(serial, model, alb)| {
+                        let s = serial.clone();
+                        let a = alb.clone();
+                        div()
+                            .id(SharedString::from(format!("adb-{serial}-{alb}")))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_adb_album(s.clone(), a.clone(), cx);
+                            }))
+                            .cursor_pointer()
+                            .h(px(36.))
+                            .px(px(12.))
+                            .rounded_full()
+                            .bg(t.surface_high())
+                            .hover(|st| st.bg(t.surface_highest()))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(icon("icons/phone.svg", px(14.), t.primary()))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(t.on_surface())
+                                            .child(alb),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.on_surface_variant())
+                                    .child(model),
+                            )
+                    }))
+                    .when(self.adb_devices.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .h(px(34.))
+                                .px(px(12.))
+                                .rounded_full()
+                                .bg(t.surface_low())
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .text_xs()
+                                .text_color(t.on_surface_variant())
+                                .child(icon("icons/phone.svg", px(14.), t.on_surface_variant()))
+                                .child("Plug phone via USB (ADB) to browse"),
+                        )
+                    })
+                    .children(recent_rows.into_iter().map(|(i, name, folder)| {
+                        div()
+                            .id(SharedString::from(format!("recent-{i}")))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.load_folder(folder.clone(), SourceKind::LocalFolder, cx);
+                            }))
+                            .cursor_pointer()
+                            .h(px(34.))
+                            .px(px(12.))
+                            .rounded_full()
+                            .hover(|s| s.bg(t.surface_high()))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon("icons/folder.svg", px(14.), t.on_surface_variant()))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.on_surface())
+                                    .child(name),
+                            )
+                    })),
+            )
+    }
+
+    // === SETTINGS MODAL (VRAM PROFILES, THEME, ASDF HOTKEYS, CSD) ===
+    fn render_settings_modal(&self, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("settings-backdrop")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.settings_open = false;
+                cx.notify();
+            }))
+            .absolute()
+            .inset_0()
+            .bg(theme::hex_alpha(0x0B0A09, 0xA8))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .id("settings-dialog")
+                    .on_click(|_, _, _| {})
+                    .w(px(520.))
+                    .p(px(22.))
+                    .rounded(px(26.))
+                    .bg(t.surface_low())
+                    .shadow(theme::dialog_shadow())
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::EXTRA_BOLD)
+                                    .text_color(t.on_surface())
+                                    .child("Settings"),
+                            )
+                            .child(
+                                div()
+                                    .id("close-settings-btn")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings_open = false;
+                                        cx.notify();
+                                    }))
+                                    .cursor_pointer()
+                                    .w(px(30.))
+                                    .h(px(30.))
+                                    .rounded_full()
+                                    .bg(t.surface_high())
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon("icons/x.svg", px(13.), t.on_surface())),
+                            ),
+                    )
+                    // GPU & VRAM Profile
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(t.on_surface_variant())
+                                            .child("VRAM & Model Loading"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(t.tertiary())
+                                            .child(format!("{} · {:.0} GB", self.gpu.name, self.gpu.vram_gb)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(4.))
+                                    .children([VramProfile::Lazy, VramProfile::Hybrid, VramProfile::Speed].into_iter().map(|p| {
+                                        let on = self.config.vram_profile == p;
+                                        div()
+                                            .id(SharedString::from(format!("vram-{p:?}")))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_vram_profile(p, cx);
+                                            }))
+                                            .cursor_pointer()
+                                            .flex_1()
+                                            .h(px(36.))
+                                            .rounded(px(if on { 18. } else { 11. }))
+                                            .bg(if on {
+                                                t.tertiary_container()
+                                            } else {
+                                                t.surface_high()
+                                            })
+                                            .text_color(if on {
+                                                t.on_tertiary_container()
+                                            } else {
+                                                t.on_surface_variant()
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(format!("{} · {:.1}G", p.label(), p.estimated_gb()))
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.on_surface_variant())
+                                    .child(self.config.vram_profile.description()),
+                            ),
+                    )
+                    // Theme Mode
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.on_surface_variant())
+                                    .child("Appearance (Material 3 Expressive)"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(4.))
+                                    .children([
+                                        ThemeMode::DynamicDark,
+                                        ThemeMode::DynamicLight,
+                                        ThemeMode::StaticDark,
+                                        ThemeMode::StaticLight,
+                                    ].into_iter().map(|m| {
+                                        let on = self.config.theme_mode == m;
+                                        div()
+                                            .id(SharedString::from(format!("theme-{m:?}")))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_theme_mode(m, cx);
+                                            }))
+                                            .cursor_pointer()
+                                            .flex_1()
+                                            .h(px(34.))
+                                            .rounded(px(if on { 17. } else { 10. }))
+                                            .bg(if on { t.primary_container() } else { t.surface_high() })
+                                            .text_color(if on {
+                                                t.on_primary_container()
+                                            } else {
+                                                t.on_surface_variant()
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(m.label())
+                                    })),
+                            ),
+                    )
+                    // Hotkeys & Window Controls
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.on_surface_variant())
+                                    .child("Culling Controls (A/D frames · F keep · S drop · E edit · Tab next)"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(4.))
+                                    .children([HotkeyPreset::Asdf, HotkeyPreset::Arrows].into_iter().map(|preset| {
+                                        let on = self.config.hotkeys.preset == preset;
+                                        div()
+                                            .id(SharedString::from(format!("hk-{preset:?}")))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_hotkey_preset(preset, cx);
+                                            }))
+                                            .cursor_pointer()
+                                            .flex_1()
+                                            .h(px(34.))
+                                            .rounded(px(if on { 17. } else { 10. }))
+                                            .bg(if on { t.primary_container() } else { t.surface_high() })
+                                            .text_color(if on {
+                                                t.on_primary_container()
+                                            } else {
+                                                t.on_surface_variant()
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(preset.label())
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.on_surface_variant())
+                                    .child("Window Controls"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(4.))
+                                    .children([
+                                        WindowControlsMode::Auto,
+                                        WindowControlsMode::Show,
+                                        WindowControlsMode::Hide,
+                                    ].into_iter().map(|wc| {
+                                        let on = self.config.window_controls == wc;
+                                        div()
+                                            .id(SharedString::from(format!("wc-mode-{wc:?}")))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_window_controls(wc, cx);
+                                            }))
+                                            .cursor_pointer()
+                                            .flex_1()
+                                            .h(px(34.))
+                                            .rounded(px(if on { 17. } else { 10. }))
+                                            .bg(if on { t.primary_container() } else { t.surface_high() })
+                                            .text_color(if on {
+                                                t.on_primary_container()
+                                            } else {
+                                                t.on_surface_variant()
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(wc.label())
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .pt(px(4.))
+                            .text_xs()
+                            .text_color(t.on_surface_variant())
+                            .child(if self.config.ai.has_flux_erase() {
+                                "Native Vulkan FLUX.1-Fill ready"
+                            } else {
+                                "Fast local inpaint active (add FLUX.1-Fill GGUF in ~/.local/share/atelje/models)"
+                            })
+                            .child(format!("Atelje {}", env!("CARGO_PKG_VERSION"))),
+                    ),
+            )
+    }
+}

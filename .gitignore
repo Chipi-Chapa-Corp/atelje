@@ -1,0 +1,8 @@
+/target
+/dist
+/.flatpak-builder
+*.log
+*.log.old
+__pycache__/
+*.pyc
+.DS_Store

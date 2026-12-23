@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+
+mkdir -p dist
+fast_mode="${ATELJE_FLATPAK_FAST:-0}"
+stage=dist/flatpak-source
+build_dir=dist/flatpak-build
+state_dir="${ATELJE_FLATPAK_STATE_DIR:-dist/flatpak-state}"
+repo_dir=dist/flatpak-repo
+cache_options=()
+scratch_dirs=("$stage" "$build_dir")
+if [[ "$fast_mode" == "1" && -n "${ATELJE_FLATPAK_STATE_DIR:-}" ]]; then
+  repo_dir="$state_dir/repo"
+else
+  scratch_dirs+=("$repo_dir")
+fi
+if [[ -z "${ATELJE_FLATPAK_STATE_DIR:-}" ]]; then
+  scratch_dirs+=("$state_dir")
+  cache_options+=(--disable-cache)
+fi
+cleanup() { rm -rf -- "${scratch_dirs[@]}"; }
+trap cleanup EXIT
+cleanup
+mkdir -p "$stage/.cargo"
+cp -a Cargo.toml Cargo.lock LICENSE "$stage/"
+cp -a crates build scripts "$stage/"
+vendor_dir="$stage/vendor"
+vendor_target="vendor"
+vendor_mount=""
+if [[ -n "${ATELJE_FLATPAK_STATE_DIR:-}" ]]; then
+  mkdir -p "$state_dir"
+  vendor_dir="$state_dir/vendor"
+  vendor_stamp="$state_dir/vendor.lock.sha256"
+  vendor_config="$state_dir/vendor.config.toml"
+  lock_hash="$(sha256sum Cargo.lock | awk '{print $1}')"
+  if [[ ! -d "$vendor_dir" || ! -f "$vendor_config" || "$(cat "$vendor_stamp" 2>/dev/null || true)" != "$lock_hash" ]]; then
+    rm -rf -- "$vendor_dir"
+    cargo vendor --locked --versioned-dirs "$vendor_dir" > "$vendor_config"
+    printf '%s\n' "$lock_hash" > "$vendor_stamp"
+  fi
+  cp "$vendor_config" "$stage/.cargo/config.toml"
+  vendor_target="/run/atelje-vendor"
+  vendor_mount="$(realpath -- "$vendor_dir")"
+else
+  cargo vendor --locked --versioned-dirs "$vendor_dir" > "$stage/.cargo/config.toml"
+fi
+python3 - "$stage/.cargo/config.toml" "$vendor_target" <<'PY'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+target = sys.argv[2]
+lines = path.read_text().splitlines()
+path.write_text('\n'.join(f'directory = "{target}"' if line.startswith('directory = ') else line for line in lines) + '\n')
+PY
+manifest=build/com.chipichapa.Atelje.json
+cargo_target=""
+if [[ -n "${ATELJE_FLATPAK_STATE_DIR:-}" ]]; then
+  if [[ "$fast_mode" == "1" ]]; then
+    mkdir -p "$state_dir/cargo-target-fast"
+    cargo_target="$(realpath -- "$state_dir/cargo-target-fast")"
+  else
+    mkdir -p "$state_dir/cargo-target"
+    cargo_target="$(realpath -- "$state_dir/cargo-target")"
+  fi
+fi
+if [[ "$fast_mode" == "1" || -n "$cargo_target" ]]; then
+  cached_manifest="dist/${manifest##*/}"
+  scratch_dirs+=("$cached_manifest")
+  python3 - "$manifest" "$cached_manifest" "$cargo_target" "$vendor_mount" "$fast_mode" <<'PY'
+import json, os, pathlib, sys
+source, destination = map(pathlib.Path, sys.argv[1:3])
+manifest = json.loads(source.read_text())
+app = next(module for module in manifest["modules"] if module["name"] == "atelje")
+options = app.setdefault("build-options", {})
+env = options.setdefault("env", {})
+if sys.argv[3]:
+    target = "/run/atelje-cargo"
+    env["CARGO_TARGET_DIR"] = target
+    options.setdefault("build-args", []).append(f"--bind-mount={target}={sys.argv[3]}")
+if sys.argv[4]:
+    options.setdefault("build-args", []).append(f"--bind-mount=/run/atelje-vendor={sys.argv[4]}")
+if sys.argv[5] == "1":
+    env["CARGO_INCREMENTAL"] = "1"
+    env["CARGO_PROFILE_RELEASE_LTO"] = "false"
+    env["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"] = "256"
+    env["CARGO_PROFILE_RELEASE_OPT_LEVEL"] = "2"
+    env["CARGO_PROFILE_RELEASE_STRIP"] = "none"
+    options["no-debuginfo"] = True
+destination.write_text(json.dumps(manifest))
+st = source.stat()
+os.utime(destination, (st.st_atime, st.st_mtime))
+PY
+  manifest="$cached_manifest"
+fi
+mkdir -p "$repo_dir"
+if [[ ! -f "$repo_dir/config" ]]; then
+  ostree init --repo="$repo_dir" --mode=archive-z2
+fi
+ostree --repo="$repo_dir" config set core.min-free-space-size 500MB
+ostree --repo="$repo_dir" config set core.min-free-space-percent 0
+
+builder_extra=()
+if [[ "$fast_mode" == "1" ]]; then
+  builder_extra+=(--user --install)
+fi
+flatpak-builder --force-clean --disable-rofiles-fuse "${cache_options[@]}" "${builder_extra[@]}" \
+  --delete-build-dirs --state-dir="$state_dir" --repo="$repo_dir" \
+  "$build_dir" "$manifest"
+if [[ "$fast_mode" == "1" ]]; then
+  exit 0
+fi
+flatpak build --runtime "$build_dir" sh -ec '
+  /app/bin/atelje --version
+  linkage="$(ldd /app/bin/atelje)"
+  if printf "%s\n" "$linkage" | grep "not found"; then exit 1; fi
+'
+flatpak build-bundle --arch=x86_64 \
+  --repo-url=https://chipi-chapa-corp.github.io/atelje/flatpak \
+  --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
+  "$repo_dir" dist/atelje-linux-x64.flatpak com.chipichapa.Atelje stable
+cp build/atelje.flatpakrepo dist/

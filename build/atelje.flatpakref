@@ -1,0 +1,8 @@
+[Flatpak Ref]
+Name=com.chipichapa.Atelje
+Branch=stable
+Title=Atelje
+Url=https://chipi-chapa-corp.github.io/atelje/flatpak
+RuntimeRepo=https://dl.flathub.org/repo/flathub.flatpakrepo
+IsRuntime=false
+SuggestRemoteName=atelje

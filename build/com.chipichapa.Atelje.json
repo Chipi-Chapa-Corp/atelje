@@ -1,0 +1,48 @@
+{
+  "app-id": "com.chipichapa.Atelje",
+  "runtime": "org.freedesktop.Platform",
+  "runtime-version": "25.08",
+  "sdk": "org.freedesktop.Sdk",
+  "sdk-extensions": ["org.freedesktop.Sdk.Extension.rust-stable"],
+  "command": "atelje",
+  "branch": "stable",
+  "finish-args": [
+    "--socket=wayland",
+    "--socket=fallback-x11",
+    "--share=ipc",
+    "--share=network",
+    "--device=dri",
+    "--filesystem=host"
+  ],
+  "build-options": {
+    "append-path": "/usr/lib/sdk/rust-stable/bin",
+    "env": {
+      "CARGO_INCREMENTAL": "0",
+      "CARGO_PROFILE_RELEASE_STRIP": "symbols"
+    }
+  },
+  "cleanup": ["/include", "/lib/pkgconfig", "/share/man", "*.a", "*.la"],
+  "modules": [
+    {
+      "name": "atelje",
+      "buildsystem": "simple",
+      "build-commands": [
+        "cargo build --release --locked --offline --package atelje-app --bin atelje",
+        "install -Dm755 \"${CARGO_TARGET_DIR:-target}/release/atelje\" /app/bin/atelje",
+        "install -Dm644 build/com.chipichapa.Atelje.desktop /app/share/applications/com.chipichapa.Atelje.desktop",
+        "install -Dm644 build/com.chipichapa.Atelje.metainfo.xml /app/share/metainfo/com.chipichapa.Atelje.metainfo.xml",
+        "install -Dm644 build/icon.svg /app/share/icons/hicolor/scalable/apps/com.chipichapa.Atelje.svg",
+        "install -Dm644 build/icon-128.png /app/share/icons/hicolor/128x128/apps/com.chipichapa.Atelje.png",
+        "install -Dm644 build/icon.png /app/share/icons/hicolor/256x256/apps/com.chipichapa.Atelje.png",
+        "install -Dm644 build/icon-512.png /app/share/icons/hicolor/512x512/apps/com.chipichapa.Atelje.png",
+        "install -Dm644 LICENSE /app/share/licenses/com.chipichapa.Atelje/LICENSE"
+      ],
+      "sources": [
+        {
+          "type": "dir",
+          "path": "../dist/flatpak-source"
+        }
+      ]
+    }
+  ]
+}

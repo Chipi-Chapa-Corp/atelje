@@ -1,0 +1,9 @@
+[Flatpak Repo]
+Title=Atelje
+Url=https://chipi-chapa-corp.github.io/atelje/flatpak
+Homepage=https://github.com/Chipi-Chapa-Corp/atelje
+Comment=Stable releases of Atelje
+Description=Stable Flatpak releases of Atelje, a native photo gallery, burst culling table, and local-AI darkroom
+Icon=https://chipi-chapa-corp.github.io/atelje/flatpak/atelje.png
+DefaultBranch=stable
+GPGVerify=false

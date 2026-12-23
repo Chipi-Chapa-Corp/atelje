@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Atelje
+Comment=Fast burst culling and local-AI photo studio
+Exec=atelje %F
+Icon=com.chipichapa.Atelje
+Terminal=false
+Categories=Graphics;Photography;Viewer;
+Keywords=photos;gallery;culling;editor;darkroom;ai;
+MimeType=image/jpeg;image/png;image/webp;image/bmp;image/tiff;inode/directory;
+StartupWMClass=com.chipichapa.Atelje

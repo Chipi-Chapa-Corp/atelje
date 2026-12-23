@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="64" y1="48" x2="448" y2="464" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2E2A24"/>
+      <stop offset="1" stop-color="#171512"/>
+    </linearGradient>
+    <linearGradient id="amber" x1="128" y1="112" x2="384" y2="400" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFE0B0"/>
+      <stop offset="0.55" stop-color="#F2C682"/>
+      <stop offset="1" stop-color="#D49D4C"/>
+    </linearGradient>
+    <linearGradient id="sage" x1="256" y1="180" x2="368" y2="330" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#D2EEBD"/>
+      <stop offset="1" stop-color="#96BD7D"/>
+    </linearGradient>
+  </defs>
+  <rect x="24" y="24" width="464" height="464" rx="124" fill="url(#bg)"/>
+  <g transform="translate(256 256)">
+    <path d="M0 -158 C34 -158 46 -130 78 -124 C110 -118 134 -132 148 -102 C162 -72 140 -48 148 -16 C156 16 174 34 156 64 C138 94 106 86 84 110 C62 134 62 162 28 164 C-6 166 -22 140 -54 138 C-86 136 -108 156 -132 132 C-156 108 -136 82 -146 50 C-156 18 -176 -4 -156 -34 C-136 -64 -106 -58 -86 -84 C-66 -110 -70 -142 -36 -152 C-22 -156 -11 -158 0 -158 Z" fill="#23201C"/>
+    <rect x="-106" y="-82" width="164" height="164" rx="44" transform="rotate(-8)" fill="#3B362F"/>
+    <rect x="-78" y="-82" width="164" height="164" rx="44" transform="rotate(6)" fill="url(#amber)"/>
+    <circle cx="8" cy="2" r="44" fill="#171512"/>
+    <circle cx="8" cy="2" r="22" fill="url(#sage)"/>
+    <path d="M98 -104 L106 -82 L128 -74 L106 -66 L98 -44 L90 -66 L68 -74 L90 -82 Z" fill="#FFE0B0"/>
+  </g>
+</svg>

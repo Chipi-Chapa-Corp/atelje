@@ -64,8 +64,8 @@ impl ThemeMode {
         match self {
             Self::DynamicDark => "Dynamic Dark",
             Self::DynamicLight => "Dynamic Light",
-            Self::StaticDark => "Warm Dark",
-            Self::StaticLight => "Warm Light",
+            Self::StaticDark => "Studio Dark",
+            Self::StaticLight => "Studio Light",
         }
     }
 

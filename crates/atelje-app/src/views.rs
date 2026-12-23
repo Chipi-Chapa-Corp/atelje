@@ -974,11 +974,11 @@ impl AteljeApp {
                                     .items_center()
                                     .gap(px(5.))
                                     .child(format!(
-                                        "{} · {}/{}",
+                                        "{}{}/{}",
                                         if active_idx == stack.best_idx {
-                                            "★ Best"
+                                            "★ "
                                         } else {
-                                            "Frame"
+                                            ""
                                         },
                                         self.active_frame_pos + 1,
                                         stack.len()
@@ -986,7 +986,7 @@ impl AteljeApp {
                             ),
                     )
                     .child(
-                        // Right synchronized 1:1 / 2:1 / 4:1 comparison loupes
+                        // Right synchronized comparison loupes
                         div()
                             .w(px(410.))
                             .h_full()
@@ -996,7 +996,7 @@ impl AteljeApp {
                             .child(self.render_loupe_card(
                                 t,
                                 best_loupe,
-                                format!("#1 Best · {:.0}%", self.photos[stack.best_idx].quality_score * 100.0),
+                                "★ #1".into(),
                                 true,
                                 cx,
                             ))
@@ -1004,8 +1004,13 @@ impl AteljeApp {
                                 t,
                                 comp_loupe,
                                 format!(
-                                    "Compare · {:.0}%",
-                                    self.photos[comp_idx].quality_score * 100.0
+                                    "#{}",
+                                    stack
+                                        .photo_indices
+                                        .iter()
+                                        .position(|&i| i == comp_idx)
+                                        .map(|p| p + 1)
+                                        .unwrap_or(2)
                                 ),
                                 self.photos[comp_idx].decision == PhotoDecision::Kept,
                                 cx,
@@ -1285,7 +1290,7 @@ impl AteljeApp {
                                                     .font_weight(FontWeight::BOLD)
                                                     .text_color(t.on_primary_container())
                                                     .child(if mask_inverted {
-                                                        "Mask 1 · Inv"
+                                                        "Mask 1 (Inv)"
                                                     } else {
                                                         "Mask 1"
                                                     }),
@@ -2358,14 +2363,14 @@ impl AteljeApp {
                                             .text_xs()
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(t.on_surface_variant())
-                                            .child("VRAM & Model Loading"),
+                                            .child("GPU Memory"),
                                     )
                                     .child(
                                         div()
                                             .text_xs()
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(t.tertiary())
-                                            .child(format!("{} · {:.0} GB", self.gpu.name, self.gpu.vram_gb)),
+                                            .child(format!("{} ({:.0} GB)", self.gpu.name, self.gpu.vram_gb)),
                                     ),
                             )
                             .child(
@@ -2398,7 +2403,7 @@ impl AteljeApp {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .child(format!("{} · {:.1}G", p.label(), p.estimated_gb()))
+                                            .child(p.label())
                                     })),
                             )
                             .child(
@@ -2419,17 +2424,17 @@ impl AteljeApp {
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(t.on_surface_variant())
-                                    .child("Appearance (Material 3 Expressive)"),
+                                    .child("Theme"),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .gap(px(4.))
                                     .children([
-                                        ThemeMode::DynamicDark,
-                                        ThemeMode::DynamicLight,
                                         ThemeMode::StaticDark,
                                         ThemeMode::StaticLight,
+                                        ThemeMode::DynamicDark,
+                                        ThemeMode::DynamicLight,
                                     ].into_iter().map(|m| {
                                         let on = self.config.theme_mode == m;
                                         div()
@@ -2467,7 +2472,7 @@ impl AteljeApp {
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(t.on_surface_variant())
-                                    .child("Culling Controls (A/D frames · F keep · S drop · E edit · Tab next)"),
+                                    .child("Hotkeys"),
                             )
                             .child(
                                 div()

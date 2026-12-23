@@ -24,9 +24,9 @@ impl VramProfile {
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::Lazy => "1.5 GB idle · loads heavy models on demand",
-            Self::Hybrid => "6.3 GB resident · fast RAM-cached FLUX erase",
-            Self::Speed => "13.5 GB resident · zero-wait across all models",
+            Self::Lazy => "1.5 GB idle, loads heavy models on demand",
+            Self::Hybrid => "6.3 GB resident, FLUX cached in RAM",
+            Self::Speed => "13.5 GB resident, zero wait across all models",
         }
     }
 
@@ -52,9 +52,9 @@ impl VramProfile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
-    #[default]
     DynamicDark,
     DynamicLight,
+    #[default]
     StaticDark,
     StaticLight,
 }
@@ -340,7 +340,7 @@ impl Default for Config {
         let gpu = GpuInfo::detect();
         Self {
             vram_profile: VramProfile::recommended_for_vram(gpu.vram_gb),
-            theme_mode: ThemeMode::DynamicDark,
+            theme_mode: ThemeMode::StaticDark,
             window_controls: WindowControlsMode::Auto,
             hotkeys: HotkeyMap::default(),
             recent_folders: Vec::new(),

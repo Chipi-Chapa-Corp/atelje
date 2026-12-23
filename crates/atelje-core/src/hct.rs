@@ -30,7 +30,36 @@ pub struct M3Scheme {
 
 impl M3Scheme {
     pub fn warm_default(dark: bool) -> Self {
-        Self::from_seed_hue(36.0, 0.56, dark)
+        if dark {
+            Self {
+                seed_rgb: 0xF2C682,
+                dark: true,
+                surface_dim: 0x12110F,
+                surface: 0x161412,
+                surface_low: 0x1B1916,
+                surface_container: 0x23201C,
+                surface_high: 0x2E2A24,
+                surface_highest: 0x3B362F,
+                on_surface: 0xEFE9DF,
+                on_surface_variant: 0xC2B8AA,
+                outline_variant: 0x4C463D,
+                primary: 0xF2C682,
+                on_primary: 0x422900,
+                primary_container: 0x5C3E0E,
+                on_primary_container: 0xFFE0B0,
+                secondary_container: 0x474137,
+                on_secondary_container: 0xF0E6D6,
+                tertiary: 0xB6D3A2,
+                on_tertiary: 0x213615,
+                tertiary_container: 0x344B27,
+                on_tertiary_container: 0xD2EEBD,
+                error: 0xF2B8B5,
+                error_container: 0x662924,
+                on_error_container: 0xFFDAD6,
+            }
+        } else {
+            Self::from_seed_hue(36.0, 0.42, false)
+        }
     }
 
     pub fn from_seed_rgb(rgb: u32, dark: bool) -> Self {
@@ -38,19 +67,19 @@ impl M3Scheme {
         let g = ((rgb >> 8) & 0xFF) as f32 / 255.0;
         let b = (rgb & 0xFF) as f32 / 255.0;
         let (h, s, _) = rgb_to_hsl(r, g, b);
-        Self::from_seed_hue(h, s.clamp(0.32, 0.72), dark)
+        Self::from_seed_hue(h, s.clamp(0.24, 0.46), dark)
     }
 
     pub fn from_seed_hue(hue: f32, chroma: f32, dark: bool) -> Self {
         let h = hue.rem_euclid(360.0);
-        let neutral_s = (chroma * 0.14).clamp(0.05, 0.12);
-        let accent_s = (chroma * 0.85 + 0.24).clamp(0.42, 0.76);
+        let neutral_s = (chroma * 0.11).clamp(0.04, 0.07);
+        let accent_s = (chroma * 0.65 + 0.18).clamp(0.32, 0.48);
         let tertiary_h = (h + 72.0).rem_euclid(360.0);
-        let tertiary_s = (accent_s * 0.62).clamp(0.30, 0.52);
+        let tertiary_s = (accent_s * 0.68).clamp(0.24, 0.38);
 
         if dark {
             Self {
-                seed_rgb: hsl_to_u32(h, accent_s, 0.68),
+                seed_rgb: hsl_to_u32(h, accent_s, 0.72),
                 dark: true,
                 surface_dim: hsl_to_u32(h, neutral_s, 0.068),
                 surface: hsl_to_u32(h, neutral_s, 0.082),
@@ -61,16 +90,16 @@ impl M3Scheme {
                 on_surface: hsl_to_u32(h, neutral_s * 0.7, 0.915),
                 on_surface_variant: hsl_to_u32(h, neutral_s * 0.9, 0.73),
                 outline_variant: hsl_to_u32(h, neutral_s, 0.28),
-                primary: hsl_to_u32(h, accent_s, 0.74),
-                on_primary: hsl_to_u32(h, accent_s * 0.9, 0.13),
-                primary_container: hsl_to_u32(h, accent_s * 0.78, 0.22),
-                on_primary_container: hsl_to_u32(h, accent_s * 0.92, 0.86),
-                secondary_container: hsl_to_u32(h, neutral_s * 1.8, 0.25),
+                primary: hsl_to_u32(h, accent_s, 0.73),
+                on_primary: hsl_to_u32(h, accent_s * 0.85, 0.14),
+                primary_container: hsl_to_u32(h, accent_s * 0.72, 0.22),
+                on_primary_container: hsl_to_u32(h, accent_s * 0.88, 0.86),
+                secondary_container: hsl_to_u32(h, neutral_s * 1.8, 0.24),
                 on_secondary_container: hsl_to_u32(h, neutral_s * 1.1, 0.90),
-                tertiary: hsl_to_u32(tertiary_h, tertiary_s, 0.74),
+                tertiary: hsl_to_u32(tertiary_h, tertiary_s, 0.72),
                 on_tertiary: hsl_to_u32(tertiary_h, tertiary_s, 0.14),
-                tertiary_container: hsl_to_u32(tertiary_h, tertiary_s * 0.82, 0.23),
-                on_tertiary_container: hsl_to_u32(tertiary_h, tertiary_s * 0.95, 0.86),
+                tertiary_container: hsl_to_u32(tertiary_h, tertiary_s * 0.78, 0.23),
+                on_tertiary_container: hsl_to_u32(tertiary_h, tertiary_s * 0.9, 0.86),
                 error: 0xF2B8B5,
                 error_container: 0x662924,
                 on_error_container: 0xFFDAD6,

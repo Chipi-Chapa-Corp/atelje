@@ -7,7 +7,7 @@ use image::{Rgba, RgbaImage};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::config::AiToolchain;
+use crate::config::{AiToolchain, VramProfile};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -277,6 +277,50 @@ impl MaskData {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiEditKind {
+    DeGlare,
+    DeShadow,
+    AiLight,
+    CustomPrompt,
+}
+
+impl AiEditKind {
+    pub fn default_label(self) -> &'static str {
+        match self {
+            Self::DeGlare => "De-glare",
+            Self::DeShadow => "De-shadow",
+            Self::AiLight => "AI Light",
+            Self::CustomPrompt => "Prompt Edit",
+        }
+    }
+
+    pub fn default_strength(self) -> f32 {
+        match self {
+            Self::AiLight => 0.85,
+            Self::DeGlare | Self::DeShadow | Self::CustomPrompt => 1.0,
+        }
+    }
+
+    pub fn default_prompt(self) -> &'static str {
+        match self {
+            Self::DeGlare => "Remove all bright specular light glare, glossy reflections, and window glass reflections completely, revealing the clean surface behind while keeping every detail, text, texture, and color completely identical and sharp.",
+            Self::DeShadow => "Remove harsh dark cast shadows so the shadowed surface has even natural daylight matching the sunlit areas. Keep all objects, textures, text, and colors completely identical and unchanged.",
+            Self::AiLight => "Correct the lighting, atmospheric haze, white balance, and exposure naturally like a subtle realistic professional photo grade. Keep realistic natural colors without oversaturation or artificial HDR look, and keep every object, face, and fine detail identical.",
+            Self::CustomPrompt => "",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AiEditLayer {
+    pub kind: AiEditKind,
+    pub label: String,
+    pub result_path: PathBuf,
+    pub strength: f32,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct EditRecipe {
     pub tone: ToneParams,
@@ -287,6 +331,8 @@ pub struct EditRecipe {
     pub active_mask: Option<MaskData>,
     #[serde(skip)]
     pub erased_override: Option<PathBuf>,
+    #[serde(skip)]
+    pub ai_edit: Option<AiEditLayer>,
 }
 
 impl EditRecipe {
@@ -299,6 +345,7 @@ impl EditRecipe {
             && !self.crop_doc.has_crop()
             && self.crop_doc.doc_scan == DocScanMode::Off
             && self.erased_override.is_none()
+            && self.ai_edit.as_ref().is_none_or(|a| a.strength < 0.005)
     }
 }
 
@@ -348,18 +395,43 @@ fn srgb_to_linear(c: f32) -> f32 {
     }
 }
 
+fn linear_to_srgb(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.0031308 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
 fn rgb_to_oklab(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
     let lr = srgb_to_linear(r);
     let lg = srgb_to_linear(g);
     let lb = srgb_to_linear(b);
-    let l = (0.41222146 * lr + 0.53633255 * lg + 0.051445995 * lb).cbrt();
-    let m = (0.2119035 * lr + 0.6806995 * lg + 0.10739696 * lb).cbrt();
-    let s = (0.08830246 * lr + 0.28171885 * lg + 0.6299787 * lb).cbrt();
+    let l = (0.41222146 * lr + 0.53633255 * lg + 0.051445995 * lb)
+        .max(0.0)
+        .cbrt();
+    let m = (0.2119035 * lr + 0.6806995 * lg + 0.10739696 * lb)
+        .max(0.0)
+        .cbrt();
+    let s = (0.08830246 * lr + 0.28171885 * lg + 0.6299787 * lb)
+        .max(0.0)
+        .cbrt();
     (
         0.21045426 * l + 0.7936178 * m - 0.004072047 * s,
         1.9779985 * l - 2.4285922 * m + 0.4505937 * s,
         0.025904037 * l + 0.78277177 * m - 0.80867577 * s,
     )
+}
+
+fn oklab_to_rgb(l_in: f32, a_in: f32, b_in: f32) -> (f32, f32, f32) {
+    let l = (l_in + 0.39633778 * a_in + 0.21580376 * b_in).powi(3);
+    let m = (l_in - 0.10556135 * a_in - 0.06385417 * b_in).powi(3);
+    let s = (l_in - 0.08948418 * a_in - 1.2914855 * b_in).powi(3);
+    let r = 4.0767417 * l - 3.3077116 * m + 0.23096993 * s;
+    let g = -1.268438 * l + 2.6097574 * m - 0.3413194 * s;
+    let b = -0.004196086 * l - 0.7034186 * m + 1.7076147 * s;
+    (linear_to_srgb(r), linear_to_srgb(g), linear_to_srgb(b))
 }
 
 /// Interactive color + edge-aware segmentation at normalized coordinates `(u, v)`.
@@ -519,13 +591,22 @@ pub fn render_edited(
     src: &RgbaImage,
     recipe: &EditRecipe,
     overlay: Option<&RgbaImage>,
+    ai_layer: Option<&RgbaImage>,
     show_mask_tint: Option<u32>,
 ) -> RgbaImage {
+    let base = if let (Some(ai_meta), Some(ai_img)) = (&recipe.ai_edit, ai_layer)
+        && ai_meta.strength > 0.005
+    {
+        blend_ai_layer(src, ai_img, ai_meta.strength.clamp(0.0, 1.0))
+    } else {
+        src.clone()
+    };
+
     let mut img = match recipe.crop_doc.quarter_turns % 4 {
-        1 => image::imageops::rotate90(src),
-        2 => image::imageops::rotate180(src),
-        3 => image::imageops::rotate270(src),
-        _ => src.clone(),
+        1 => image::imageops::rotate90(&base),
+        2 => image::imageops::rotate180(&base),
+        3 => image::imageops::rotate270(&base),
+        _ => base,
     };
     if recipe.crop_doc.rotation_deg.abs() >= 0.05 {
         img = rotate_auto_crop(&img, recipe.crop_doc.rotation_deg);
@@ -942,6 +1023,540 @@ fn rotate_auto_crop(src: &RgbaImage, deg: f32) -> RgbaImage {
     RgbaImage::from_raw(src.width(), src.height(), out).unwrap_or_else(|| src.clone())
 }
 
+fn blend_ai_layer(src: &RgbaImage, ai: &RgbaImage, strength: f32) -> RgbaImage {
+    let ai_sized = if ai.width() == src.width() && ai.height() == src.height() {
+        std::borrow::Cow::Borrowed(ai)
+    } else {
+        std::borrow::Cow::Owned(image::imageops::resize(
+            ai,
+            src.width(),
+            src.height(),
+            image::imageops::FilterType::Triangle,
+        ))
+    };
+    if strength >= 0.995 {
+        return ai_sized.into_owned();
+    }
+    let w = src.width() as usize;
+    let h = src.height() as usize;
+    let s_raw = src.as_raw();
+    let a_raw = ai_sized.as_raw();
+    let mut out = vec![255u8; w * h * 4];
+    let inv = 1.0 - strength;
+    out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+        let row_off = y * w * 4;
+        for x in 0..w {
+            let i = row_off + x * 4;
+            let o = x * 4;
+            row[o] = (s_raw[i] as f32 * inv + a_raw[i] as f32 * strength).round() as u8;
+            row[o + 1] = (s_raw[i + 1] as f32 * inv + a_raw[i + 1] as f32 * strength).round() as u8;
+            row[o + 2] = (s_raw[i + 2] as f32 * inv + a_raw[i + 2] as f32 * strength).round() as u8;
+            row[o + 3] = 255;
+        }
+    });
+    RgbaImage::from_raw(src.width(), src.height(), out).unwrap_or_else(|| src.clone())
+}
+
+fn configure_sd_cli_env(cmd: &mut Command, sd_cli: &Path) {
+    if let Some(dir) = sd_cli.parent() {
+        let dir_s = dir.to_string_lossy();
+        let next = match std::env::var("LD_LIBRARY_PATH") {
+            Ok(prev) if !prev.is_empty() => format!("{dir_s}:{prev}"),
+            _ => dir_s.into_owned(),
+        };
+        cmd.env("LD_LIBRARY_PATH", next);
+    }
+}
+
+fn percentile_f32(vals: &mut [f32], q: f32) -> f32 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let idx = ((vals.len() - 1) as f32 * q.clamp(0.0, 1.0)).round() as usize;
+    vals[idx]
+}
+
+fn box_blur_f32(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
+    if radius == 0 || w == 0 || h == 0 {
+        return src.to_vec();
+    }
+    let mut tmp = vec![0.0f32; w * h];
+    let mut out = vec![0.0f32; w * h];
+    let r = radius as isize;
+    let diam = (2 * radius + 1) as f32;
+    tmp.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        let srow = &src[y * w..(y + 1) * w];
+        let mut acc = 0.0f32;
+        for dx in -r..=r {
+            acc += srow[dx.clamp(0, w as isize - 1) as usize];
+        }
+        row[0] = acc / diam;
+        for (x, cell) in row.iter_mut().enumerate().skip(1) {
+            let add_x = (x as isize + r).min(w as isize - 1) as usize;
+            let rem_x = (x as isize - 1 - r).max(0) as usize;
+            acc += srow[add_x] - srow[rem_x];
+            *cell = acc / diam;
+        }
+    });
+    out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        for x in 0..w {
+            let mut acc = 0.0f32;
+            for dy in -r..=r {
+                let yy = (y as isize + dy).clamp(0, h as isize - 1) as usize;
+                acc += tmp[yy * w + x];
+            }
+            row[x] = acc / diam;
+        }
+    });
+    out
+}
+
+/// Anchors a generative glare/shadow edit back to the original image's exact white balance and
+/// exposure using genuinely untouched pixels, and blends through a smooth change mask so untouched
+/// regions remain pixel-identical to the full-resolution source.
+pub fn apply_oklab_color_anchor(
+    src: &RgbaImage,
+    gen_img: &RgbaImage,
+    is_shadow: bool,
+) -> RgbaImage {
+    let w = src.width() as usize;
+    let h = src.height() as usize;
+    let gen_full = if gen_img.width() == src.width() && gen_img.height() == src.height() {
+        std::borrow::Cow::Borrowed(gen_img)
+    } else {
+        std::borrow::Cow::Owned(image::imageops::resize(
+            gen_img,
+            src.width(),
+            src.height(),
+            image::imageops::FilterType::Lanczos3,
+        ))
+    };
+
+    let n = w * h;
+    let s_raw = src.as_raw();
+    let g_raw = gen_full.as_raw();
+
+    let mut src_lab = vec![[0.0f32; 3]; n];
+    let mut gen_lab = vec![[0.0f32; 3]; n];
+    src_lab.par_iter_mut().enumerate().for_each(|(i, dst)| {
+        let p = i * 4;
+        let (l, a, b) = rgb_to_oklab(
+            s_raw[p] as f32 / 255.0,
+            s_raw[p + 1] as f32 / 255.0,
+            s_raw[p + 2] as f32 / 255.0,
+        );
+        *dst = [l, a, b];
+    });
+    gen_lab.par_iter_mut().enumerate().for_each(|(i, dst)| {
+        let p = i * 4;
+        let (l, a, b) = rgb_to_oklab(
+            g_raw[p] as f32 / 255.0,
+            g_raw[p + 1] as f32 / 255.0,
+            g_raw[p + 2] as f32 / 255.0,
+        );
+        *dst = [l, a, b];
+    });
+
+    // Subsample up to ~40k pixels for ultra-fast robust median/IQR estimation
+    let step = (n / 40_000).max(1);
+    let mut unchanged_idx = Vec::new();
+    let mut fallback_idx = Vec::new();
+    let mut sampled_total = 0usize;
+    for i in (0..n).step_by(step) {
+        sampled_total += 1;
+        let sl = src_lab[i][0];
+        let dl = (gen_lab[i][0] - sl).abs();
+        if is_shadow {
+            if sl > 0.28 && dl < 0.12 {
+                unchanged_idx.push(i);
+            }
+            if sl > 0.20 {
+                fallback_idx.push(i);
+            }
+        } else {
+            if sl > 0.10 && sl < 0.85 {
+                fallback_idx.push(i);
+                if dl < 0.10 {
+                    unchanged_idx.push(i);
+                }
+            }
+        }
+    }
+
+    let unchanged_ratio = unchanged_idx.len() as f32 / sampled_total.max(1) as f32;
+    let anchor_l = unchanged_ratio >= 0.06;
+    let anchor_idx = if anchor_l {
+        unchanged_idx
+    } else if !fallback_idx.is_empty() {
+        fallback_idx
+    } else {
+        (0..n).step_by(step).collect()
+    };
+
+    let mut mx = [0.0f32; 3];
+    let mut my = [0.0f32; 3];
+    let mut gain = [1.0f32; 3];
+    for ch in 0..3 {
+        if ch == 0 && !anchor_l {
+            continue;
+        }
+        let mut xs: Vec<f32> = anchor_idx.iter().map(|&i| gen_lab[i][ch]).collect();
+        let mut ys: Vec<f32> = anchor_idx.iter().map(|&i| src_lab[i][ch]).collect();
+        mx[ch] = percentile_f32(&mut xs, 0.5);
+        my[ch] = percentile_f32(&mut ys, 0.5);
+        let mut dx: Vec<f32> = xs.iter().map(|&v| (v - mx[ch]).abs()).collect();
+        let mut dy: Vec<f32> = ys.iter().map(|&v| (v - my[ch]).abs()).collect();
+        let sx = percentile_f32(&mut dx, 0.75) + 1e-4;
+        let sy = percentile_f32(&mut dy, 0.75) + 1e-4;
+        gain[ch] = if ch == 0 {
+            (sy / sx).clamp(0.88, 1.12)
+        } else {
+            (sy / sx).clamp(0.75, 1.20)
+        };
+    }
+
+    let mut anchored = vec![[0.0f32; 3]; n];
+    let mut raw_change = vec![0.0f32; n];
+    anchored
+        .par_iter_mut()
+        .zip(raw_change.par_iter_mut())
+        .enumerate()
+        .for_each(|(i, (anc, chg))| {
+            let s = src_lab[i];
+            let g = gen_lab[i];
+            let al = if anchor_l {
+                (g[0] - mx[0]) * gain[0] + my[0]
+            } else {
+                g[0]
+            };
+            let aa = (g[1] - mx[1]) * gain[1] + my[1];
+            let ab = (g[2] - mx[2]) * gain[2] + my[2];
+            *anc = [al, aa, ab];
+            let dc = ((aa - s[1]).powi(2) + (ab - s[2]).powi(2)).sqrt();
+            *chg = if is_shadow {
+                (al - s[0]).max(0.0) + 0.35 * dc
+            } else {
+                (al - s[0]).abs() + 1.2 * dc
+            };
+        });
+
+    let blur_r = ((w.max(h) as f32 / 220.0).round() as usize).clamp(2, 12);
+    let smooth_1 = box_blur_f32(&raw_change, w, h, blur_r);
+    let smooth_2 = box_blur_f32(&smooth_1, w, h, blur_r);
+
+    let mut out = vec![255u8; n * 4];
+    out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+        for x in 0..w {
+            let i = y * w + x;
+            let m = ((smooth_2[i] - 0.015) / 0.055).clamp(0.0, 1.0);
+            let o = x * 4;
+            if m < 0.002 {
+                row[o] = s_raw[i * 4];
+                row[o + 1] = s_raw[i * 4 + 1];
+                row[o + 2] = s_raw[i * 4 + 2];
+                row[o + 3] = 255;
+            } else {
+                let s = src_lab[i];
+                let a = anchored[i];
+                let (r, g, b) = oklab_to_rgb(
+                    s[0] + (a[0] - s[0]) * m,
+                    s[1] + (a[1] - s[1]) * m,
+                    s[2] + (a[2] - s[2]) * m,
+                );
+                row[o] = (r * 255.0).round() as u8;
+                row[o + 1] = (g * 255.0).round() as u8;
+                row[o + 2] = (b * 255.0).round() as u8;
+                row[o + 3] = 255;
+            }
+        }
+    });
+
+    RgbaImage::from_raw(src.width(), src.height(), out).unwrap_or_else(|| src.clone())
+}
+
+/// Transfers semantic lighting, haze removal, and white-balance corrections from a lower-resolution
+/// AI edit onto the full-resolution source while preserving 100% of original high-frequency detail
+/// (faces, text, stonework, foliage) in OKLab.
+pub fn apply_detail_preserving_light_transfer(
+    src_full: &RgbaImage,
+    gen_img: &RgbaImage,
+) -> RgbaImage {
+    let w = src_full.width() as usize;
+    let h = src_full.height() as usize;
+    let gw = gen_img.width().max(1);
+    let gh = gen_img.height().max(1);
+
+    // Downscale original to the AI working size, compute smooth OKLab lighting/color delta there,
+    // then upsample that smooth delta to full resolution so original micro-detail is 100% preserved!
+    let src_small = if src_full.width() == gw && src_full.height() == gh {
+        std::borrow::Cow::Borrowed(src_full)
+    } else {
+        std::borrow::Cow::Owned(image::imageops::resize(
+            src_full,
+            gw,
+            gh,
+            image::imageops::FilterType::Lanczos3,
+        ))
+    };
+
+    let sw = gw as usize;
+    let sh = gh as usize;
+    let sn = sw * sh;
+    let ss_raw = src_small.as_raw();
+    let g_raw = gen_img.as_raw();
+
+    let mut d_l = vec![0.0f32; sn];
+    let mut d_a = vec![0.0f32; sn];
+    let mut d_b = vec![0.0f32; sn];
+    d_l.par_iter_mut()
+        .zip(d_a.par_iter_mut())
+        .zip(d_b.par_iter_mut())
+        .enumerate()
+        .for_each(|(i, ((dl, da), db))| {
+            let p = i * 4;
+            let (sl, sa, sb) = rgb_to_oklab(
+                ss_raw[p] as f32 / 255.0,
+                ss_raw[p + 1] as f32 / 255.0,
+                ss_raw[p + 2] as f32 / 255.0,
+            );
+            let (gl, ga, gb) = rgb_to_oklab(
+                g_raw[p] as f32 / 255.0,
+                g_raw[p + 1] as f32 / 255.0,
+                g_raw[p + 2] as f32 / 255.0,
+            );
+            *dl = gl - sl;
+            *da = ga - sa;
+            *db = gb - sb;
+        });
+
+    // Lightly smooth delta (radius=2 at ~896px) to suppress diffusion micro-jitter while keeping
+    // sharp region boundaries (sky/building, face/background).
+    let d_l = box_blur_f32(&d_l, sw, sh, 2);
+    let d_a = box_blur_f32(&d_a, sw, sh, 2);
+    let d_b = box_blur_f32(&d_b, sw, sh, 2);
+
+    let full_raw = src_full.as_raw();
+    let mut out = vec![255u8; w * h * 4];
+    out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+        let fy = ((y as f32 + 0.5) / h.max(1) as f32 * sh as f32 - 0.5)
+            .clamp(0.0, (sh.saturating_sub(1)) as f32);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let ty = fy - y0 as f32;
+
+        for x in 0..w {
+            let fx = ((x as f32 + 0.5) / w.max(1) as f32 * sw as f32 - 0.5)
+                .clamp(0.0, (sw.saturating_sub(1)) as f32);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let tx = fx - x0 as f32;
+
+            let i00 = y0 * sw + x0;
+            let i10 = y0 * sw + x1;
+            let i01 = y1 * sw + x0;
+            let i11 = y1 * sw + x1;
+            let bilerp = |arr: &[f32]| -> f32 {
+                let top = arr[i00] + (arr[i10] - arr[i00]) * tx;
+                let bot = arr[i01] + (arr[i11] - arr[i01]) * tx;
+                top + (bot - top) * ty
+            };
+
+            let p = (y * w + x) * 4;
+            let (sl, sa, sb) = rgb_to_oklab(
+                full_raw[p] as f32 / 255.0,
+                full_raw[p + 1] as f32 / 255.0,
+                full_raw[p + 2] as f32 / 255.0,
+            );
+            let (r, g, b) = oklab_to_rgb(
+                (sl + bilerp(&d_l)).clamp(0.0, 1.0),
+                sa + bilerp(&d_a),
+                sb + bilerp(&d_b),
+            );
+            let o = x * 4;
+            row[o] = (r * 255.0).round() as u8;
+            row[o + 1] = (g * 255.0).round() as u8;
+            row[o + 2] = (b * 255.0).round() as u8;
+            row[o + 3] = 255;
+        }
+    });
+
+    RgbaImage::from_raw(src_full.width(), src_full.height(), out)
+        .unwrap_or_else(|| src_full.clone())
+}
+
+fn composite_through_mask(src: &RgbaImage, edited: &RgbaImage, mask: &MaskData) -> RgbaImage {
+    let w = src.width() as usize;
+    let h = src.height() as usize;
+    let s_raw = src.as_raw();
+    let e_raw = edited.as_raw();
+    let mut out = vec![255u8; w * h * 4];
+    out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+        let v = (y as f32 + 0.5) / h.max(1) as f32;
+        let row_off = y * w * 4;
+        for x in 0..w {
+            let u = (x as f32 + 0.5) / w.max(1) as f32;
+            let a = mask.sample(u, v);
+            let i = row_off + x * 4;
+            let o = x * 4;
+            if a <= 0.005 {
+                row[o] = s_raw[i];
+                row[o + 1] = s_raw[i + 1];
+                row[o + 2] = s_raw[i + 2];
+                row[o + 3] = 255;
+            } else {
+                let inv = 1.0 - a;
+                row[o] = (s_raw[i] as f32 * inv + e_raw[i] as f32 * a).round() as u8;
+                row[o + 1] = (s_raw[i + 1] as f32 * inv + e_raw[i + 1] as f32 * a).round() as u8;
+                row[o + 2] = (s_raw[i + 2] as f32 * inv + e_raw[i + 2] as f32 * a).round() as u8;
+                row[o + 3] = 255;
+            }
+        }
+    });
+    RgbaImage::from_raw(src.width(), src.height(), out).unwrap_or_else(|| src.clone())
+}
+
+pub struct AiEditRequest<'a> {
+    pub src_path: &'a Path,
+    pub src_img: &'a RgbaImage,
+    pub kind: AiEditKind,
+    pub custom_prompt: Option<&'a str>,
+    pub mask: Option<&'a MaskData>,
+    pub toolchain: &'a AiToolchain,
+    pub vram_profile: VramProfile,
+    pub out_dir: &'a Path,
+}
+
+/// Runs native Vulkan FLUX.2-klein-4B (`sd-cli`) for De-glare, De-shadow, AI Light, or Custom Prompt.
+/// Preserves full source resolution and strictly respects `mask` when provided.
+pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<PathBuf> {
+    let AiEditRequest {
+        src_path,
+        src_img,
+        kind,
+        custom_prompt,
+        mask,
+        toolchain,
+        vram_profile,
+        out_dir,
+    } = req;
+    let sd_cli = toolchain
+        .sd_cli_path
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("sd-cli not found"))?;
+    let flux2 = toolchain
+        .flux2_klein_gguf
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("FLUX.2-klein-4B GGUF not found"))?;
+    let llm = toolchain
+        .flux2_llm_gguf
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("Qwen3-4B GGUF text encoder not found"))?;
+    let vae = toolchain
+        .flux2_vae_path
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("FLUX.2 VAE not found"))?;
+
+    std::fs::create_dir_all(out_dir)?;
+    let stem = src_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("photo");
+    let tag = match kind {
+        AiEditKind::DeGlare => "deglare",
+        AiEditKind::DeShadow => "deshadow",
+        AiEditKind::AiLight => "ailight",
+        AiEditKind::CustomPrompt => "prompt",
+    };
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let ref_png = out_dir.join(format!("_{stem}_{tag}_ref_{nonce}.png"));
+    let raw_out = out_dir.join(format!("_{stem}_{tag}_raw_{nonce}.png"));
+    let out_path = out_dir.join(format!("{stem}_{tag}_{nonce}.png"));
+
+    let max_side = 896.0f32;
+    let scale = (max_side / src_img.width().max(src_img.height()).max(1) as f32).min(1.0);
+    let w = ((((src_img.width() as f32 * scale) as u32) / 16) * 16).max(256);
+    let h = ((((src_img.height() as f32 * scale) as u32) / 16) * 16).max(256);
+    let resized = image::imageops::resize(src_img, w, h, image::imageops::FilterType::Lanczos3);
+    resized.save(&ref_png)?;
+
+    let prompt = match custom_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => p,
+        None => kind.default_prompt(),
+    };
+
+    let mut cmd = Command::new(sd_cli);
+    configure_sd_cli_env(&mut cmd, sd_cli);
+    cmd.args([
+        "--diffusion-model",
+        &flux2.to_string_lossy(),
+        "--vae",
+        &vae.to_string_lossy(),
+        "--llm",
+        &llm.to_string_lossy(),
+        "-r",
+        &ref_png.to_string_lossy(),
+        "-p",
+        prompt,
+        "--cfg-scale",
+        "1.0",
+        "--steps",
+        "4",
+        "-W",
+        &w.to_string(),
+        "-H",
+        &h.to_string(),
+        "-s",
+        "42",
+        "--diffusion-fa",
+        "-o",
+        &raw_out.to_string_lossy(),
+    ]);
+    if vram_profile == VramProfile::Lazy {
+        cmd.arg("--offload-to-cpu");
+    }
+
+    let output = cmd.output()?;
+    let _ = std::fs::remove_file(&ref_png);
+    if !output.status.success() || !raw_out.exists() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail: String = stderr.chars().rev().take(240).collect::<Vec<_>>().into_iter().rev().collect();
+        anyhow::bail!("FLUX.2 Vulkan edit failed: {tail}");
+    }
+
+    let gen_rgba = image::open(&raw_out)?.to_rgba8();
+    let _ = std::fs::remove_file(&raw_out);
+
+    let full_processed = match kind {
+        AiEditKind::DeGlare => apply_oklab_color_anchor(src_img, &gen_rgba, false),
+        AiEditKind::DeShadow => apply_oklab_color_anchor(src_img, &gen_rgba, true),
+        AiEditKind::AiLight => apply_detail_preserving_light_transfer(src_img, &gen_rgba),
+        AiEditKind::CustomPrompt => {
+            if gen_rgba.width() == src_img.width() && gen_rgba.height() == src_img.height() {
+                gen_rgba
+            } else {
+                image::imageops::resize(
+                    &gen_rgba,
+                    src_img.width(),
+                    src_img.height(),
+                    image::imageops::FilterType::Lanczos3,
+                )
+            }
+        }
+    };
+
+    let final_img = if let Some(m) = mask {
+        composite_through_mask(src_img, &full_processed, m)
+    } else {
+        full_processed
+    };
+    final_img.save(&out_path)?;
+    Ok(out_path)
+}
+
 /// Erases the masked object using native Vulkan FLUX.1-Fill + ObjectRemoval LoRA when installed,
 /// or a fast multi-scale diffusion inpainter fallback in pure Rust.
 pub fn erase_masked_object(
@@ -1002,6 +1617,7 @@ fn run_flux_fill_erase(
     mask_img.save(&mask_png)?;
 
     let mut cmd = Command::new(sd_cli);
+    configure_sd_cli_env(&mut cmd, sd_cli);
     cmd.args([
         "--diffusion-model",
         &flux.to_string_lossy(),
@@ -1199,7 +1815,7 @@ mod tests {
             *p = Rgba([50, 55, 60, 255]);
         }
         let recipe = EditRecipe::default();
-        let out = render_edited(&img, &recipe, None, None);
+        let out = render_edited(&img, &recipe, None, None, None);
         assert_eq!(out.get_pixel(10, 10), img.get_pixel(10, 10));
 
         let mut masked = recipe;
@@ -1216,7 +1832,7 @@ mod tests {
             alpha,
             inverted: false,
         });
-        let out_m = render_edited(&img, &masked, None, None);
+        let out_m = render_edited(&img, &masked, None, None, None);
         assert_eq!(out_m.get_pixel(4, 10)[0], 50);
         assert!(out_m.get_pixel(24, 10)[0] > 60);
     }
@@ -1264,7 +1880,7 @@ mod tests {
         assert!(red.r > 190 && red.b < 60);
         let mut recipe = EditRecipe::default();
         recipe.color_pick.picked_colors.push(red);
-        let out = render_edited(&img, &recipe, None, None);
+        let out = render_edited(&img, &recipe, None, None, None);
         let p_red = out.get_pixel(10, 10);
         let p_blue = out.get_pixel(30, 10);
         // Red stays vivid, blue turns grayscale (R ≈ G ≈ B)
@@ -1277,7 +1893,7 @@ mod tests {
         let img = RgbaImage::new(30, 12);
         let mut recipe = EditRecipe::default();
         recipe.crop_doc.quarter_turns = 1;
-        let out = render_edited(&img, &recipe, None, None);
+        let out = render_edited(&img, &recipe, None, None, None);
         assert_eq!((out.width(), out.height()), (12, 30));
     }
 
@@ -1287,7 +1903,70 @@ mod tests {
         let mut recipe = EditRecipe::default();
         recipe.crop_doc.crop_rect = [0.25, 0.25, 0.75, 0.75];
         assert!(!recipe.is_identity());
-        let out = render_edited(&img, &recipe, None, None);
+        let out = render_edited(&img, &recipe, None, None, None);
         assert_eq!((out.width(), out.height()), (50, 40));
+    }
+
+    #[test]
+    fn oklab_anchor_preserves_lit_wall_color_while_lifting_shadow() {
+        let mut src = RgbaImage::new(64, 64);
+        let mut gen_img = RgbaImage::new(64, 64);
+        for y in 0..64 {
+            for x in 0..64 {
+                if x < 20 {
+                    // Cast shadow strip on left
+                    src.put_pixel(x, y, Rgba([65, 62, 55, 255]));
+                } else {
+                    // Sunlit neutral ochre wall on right (68% of image)
+                    src.put_pixel(x, y, Rgba([180, 165, 130, 255]));
+                }
+                // Simulated raw FLUX.2 output: shadow removed, but whole wall drifted warmer/brighter!
+                gen_img.put_pixel(x, y, Rgba([210, 192, 135, 255]));
+            }
+        }
+        let anchored = apply_oklab_color_anchor(&src, &gen_img, true);
+        // Untouched sunlit right side must match original sunlit wall (zero color drift!)
+        let lit = anchored.get_pixel(52, 32);
+        assert!((lit[0] as i32 - 180).abs() <= 2, "lit R drifted: {lit:?}");
+        assert!((lit[1] as i32 - 165).abs() <= 2, "lit G drifted: {lit:?}");
+        assert!((lit[2] as i32 - 130).abs() <= 2, "lit B drifted: {lit:?}");
+        // Shadowed left strip must be lifted close to the original sunlit wall!
+        let lifted = anchored.get_pixel(6, 32);
+        assert!(lifted[0] > 165 && lifted[1] > 150, "shadow did not lift: {lifted:?}");
+    }
+
+    #[test]
+    fn detail_preserving_light_transfer_keeps_high_frequency_contrast() {
+        let mut src = RgbaImage::new(64, 64);
+        for y in 0..64 {
+            for x in 0..64 {
+                let v = if (x + y) % 2 == 0 { 90u8 } else { 140u8 };
+                src.put_pixel(x, y, Rgba([v, v, v, 255]));
+            }
+        }
+        let gen_small = RgbaImage::from_pixel(16, 16, Rgba([170, 168, 165, 255]));
+        let out = apply_detail_preserving_light_transfer(&src, &gen_small);
+        let p0 = out.get_pixel(30, 30)[0] as i32;
+        let p1 = out.get_pixel(31, 30)[0] as i32;
+        // Lighting lifted AND checkerboard high-frequency edge contrast preserved!
+        assert!(p0 > 120 && p1 > 160 && (p1 - p0) >= 35, "p0={p0}, p1={p1}");
+    }
+
+    #[test]
+    fn ai_layer_strength_blends_cleanly_in_render_edited() {
+        let src = RgbaImage::from_pixel(16, 16, Rgba([40, 40, 40, 255]));
+        let ai = RgbaImage::from_pixel(16, 16, Rgba([200, 200, 200, 255]));
+        let recipe = EditRecipe {
+            ai_edit: Some(AiEditLayer {
+                kind: AiEditKind::DeShadow,
+                label: "De-shadow".into(),
+                result_path: PathBuf::from("dummy.png"),
+                strength: 0.5,
+            }),
+            ..Default::default()
+        };
+        assert!(!recipe.is_identity());
+        let mid = render_edited(&src, &recipe, None, Some(&ai), None);
+        assert!((mid.get_pixel(8, 8)[0] as i32 - 120).abs() <= 2);
     }
 }

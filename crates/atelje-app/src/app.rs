@@ -5,13 +5,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use atelje_core::{
-    AdbDevice, AlbumDiskCache, CachedPhotoMeta, Config, DESCRIPTOR_DIM, DocScanMode, EditRecipe,
-    GPhotosAlbum, GPhotosClient, GpuInfo, HotkeyMap, HotkeyPreset, IssueKind, M3Scheme, MaskData,
-    PhotoDecision, PhotoItem, PhotoStack, SourceKind, SubfolderEntry, ThemeMode, VramProfile,
-    WindowControlsMode, analyze_thumbnail, apply_cull_to_trash, build_stacks, detect_adb_devices,
-    erase_masked_object, extract_seed_rgb, inspect_thumbnail, load_album_cache, render_edited,
-    rgba_to_bgra, sample_average_color, save_album_cache, save_album_state,
-    save_jpeg_preserving_metadata, scan_folder, scan_subfolders, segment_at_point, sync_adb_album,
+    AdbDevice, AiEditKind, AiEditLayer, AiEditRequest, AlbumDiskCache, CachedPhotoMeta, Config,
+    DESCRIPTOR_DIM, DocScanMode, EditRecipe, GPhotosAlbum, GPhotosClient, GpuInfo, HotkeyMap,
+    HotkeyPreset, IssueKind, M3Scheme, MaskData, PhotoDecision, PhotoItem, PhotoStack, SourceKind,
+    SubfolderEntry, ThemeMode, VramProfile, WindowControlsMode, analyze_thumbnail,
+    apply_cull_to_trash, build_stacks, detect_adb_devices, erase_masked_object, extract_seed_rgb,
+    inspect_thumbnail, load_album_cache, render_edited, rgba_to_bgra, run_flux2_ai_edit,
+    sample_average_color, save_album_cache, save_album_state, save_jpeg_preserving_metadata,
+    scan_folder, scan_subfolders, segment_at_point, sync_adb_album,
 };
 use gpui::{
     Context, FocusHandle, Focusable, KeyDownEvent, KeyUpEvent, RenderImage, ScrollDelta,
@@ -98,6 +99,7 @@ pub enum FaderKind {
     ColorTolerance,
     DoubleOpacity,
     Rotation,
+    AiStrength,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,7 +131,7 @@ pub struct Toast {
 #[derive(Debug, Clone)]
 pub enum UndoAction {
     Decision { photo_idx: usize, prev: PhotoDecision },
-    Recipe { photo_idx: usize, prev: EditRecipe },
+    Recipe { photo_idx: usize, prev: Box<EditRecipe> },
 }
 
 pub enum BgEvent {
@@ -190,6 +192,13 @@ pub enum BgEvent {
     EraseFinished {
         photo_idx: usize,
         result: Result<PathBuf, String>,
+    },
+    AiEditFinished {
+        photo_idx: usize,
+        kind: AiEditKind,
+        label: String,
+        strength: f32,
+        result: Result<(PathBuf, Arc<RgbaImage>), String>,
     },
     SaveFinished {
         photo_idx: usize,
@@ -288,6 +297,11 @@ pub struct AteljeApp {
     pub crop_drag_orig: [f32; 4],
     pub erase_menu_open: bool,
     pub erase_busy: bool,
+    pub ai_busy: Option<AiEditKind>,
+    pub ai_prompt_text: String,
+    pub ai_prompt_focused: bool,
+    pub ai_layer_cache: HashMap<PathBuf, Arc<RgbaImage>>,
+    pub ai_layer_fast: Option<(PathBuf, Arc<RgbaImage>)>,
     pub save_menu_open: bool,
     pub save_busy: bool,
     pub saved_recipes: HashMap<usize, EditRecipe>,
@@ -434,6 +448,11 @@ impl AteljeApp {
             crop_drag_orig: [0.0, 0.0, 1.0, 1.0],
             erase_menu_open: false,
             erase_busy: false,
+            ai_busy: None,
+            ai_prompt_text: String::new(),
+            ai_prompt_focused: false,
+            ai_layer_cache: HashMap::new(),
+            ai_layer_fast: None,
             save_menu_open: false,
             save_busy: false,
             saved_recipes: HashMap::new(),
@@ -1038,6 +1057,39 @@ impl AteljeApp {
                         }
                     }
                 }
+                BgEvent::AiEditFinished {
+                    photo_idx,
+                    kind,
+                    label,
+                    strength,
+                    result,
+                } => {
+                    self.ai_busy = None;
+                    match result {
+                        Ok((result_path, rgba)) => {
+                            self.ai_layer_fast =
+                                Some((result_path.clone(), make_fast_preview_src(&rgba)));
+                            self.ai_layer_cache.insert(result_path.clone(), rgba);
+                            if photo_idx < self.photos.len() {
+                                self.push_recipe_undo(photo_idx);
+                                self.photos[photo_idx].recipe.ai_edit = Some(AiEditLayer {
+                                    kind,
+                                    label: label.clone(),
+                                    result_path,
+                                    strength,
+                                });
+                            }
+                            self.show_mask_overlay = false;
+                            if self.darkroom_photo_idx == Some(photo_idx) {
+                                self.schedule_darkroom_render(cx);
+                            }
+                            self.set_toast(format!("{label} applied"), cx);
+                        }
+                        Err(e) => {
+                            self.set_toast(format!("AI edit failed: {e}"), cx);
+                        }
+                    }
+                }
                 BgEvent::SaveFinished {
                     photo_idx,
                     saved_recipe,
@@ -1458,13 +1510,21 @@ impl AteljeApp {
         if self.darkroom_tab == DarkroomTab::CropDoc {
             recipe.crop_doc.crop_rect = [0.0, 0.0, 1.0, 1.0];
         }
+        let ai_layer = recipe.ai_edit.as_ref().and_then(|layer| {
+            if let Some((cached_p, fast)) = &self.ai_layer_fast
+                && cached_p == &layer.result_path
+            {
+                return Some(fast.clone());
+            }
+            self.ai_layer_cache.get(&layer.result_path).cloned()
+        });
         self.darkroom_generation = self.darkroom_generation.wrapping_add(1);
         let show_tint = if self.show_mask_overlay && recipe.active_mask.is_some() {
             Some(self.theme.scheme.primary)
         } else {
             None
         };
-        let edited = render_edited(&src, &recipe, None, show_tint);
+        let edited = render_edited(&src, &recipe, None, ai_layer.as_deref(), show_tint);
         self.darkroom_edited = Some(rgba_image_to_render_image(edited));
         cx.notify();
     }
@@ -1480,6 +1540,11 @@ impl AteljeApp {
         if self.darkroom_tab == DarkroomTab::CropDoc {
             recipe.crop_doc.crop_rect = [0.0, 0.0, 1.0, 1.0];
         }
+        let ai_cached = recipe
+            .ai_edit
+            .as_ref()
+            .and_then(|l| self.ai_layer_cache.get(&l.result_path).cloned());
+        let ai_path = recipe.ai_edit.as_ref().map(|l| l.result_path.clone());
         self.darkroom_generation = self.darkroom_generation.wrapping_add(1);
         let generation = self.darkroom_generation;
         let show_tint = if self.show_mask_overlay && recipe.active_mask.is_some() {
@@ -1494,7 +1559,12 @@ impl AteljeApp {
             let overlay = overlay_path
                 .and_then(|p| image::open(p).ok())
                 .map(|i| i.to_rgba8());
-            let edited = render_edited(&src, &recipe, overlay.as_ref(), show_tint);
+            let ai_loaded = ai_cached.or_else(|| {
+                ai_path
+                    .and_then(|p| image::open(p).ok())
+                    .map(|i| Arc::new(i.to_rgba8()))
+            });
+            let edited = render_edited(&src, &recipe, overlay.as_ref(), ai_loaded.as_deref(), show_tint);
             let preview = rgba_image_to_render_image(edited);
             let _ = tx.send(BgEvent::EditedPreviewReady {
                 photo_idx,
@@ -1582,9 +1652,9 @@ impl AteljeApp {
             UndoAction::Recipe { photo_idx, prev } => {
                 if let Some(p) = self.photos.get_mut(photo_idx) {
                     let cur = p.recipe.clone();
-                    p.recipe = prev;
+                    p.recipe = *prev;
                     self.redo_stack
-                        .push(UndoAction::Recipe { photo_idx, prev: cur });
+                        .push(UndoAction::Recipe { photo_idx, prev: Box::new(cur) });
                 }
                 self.rebuild_mask_silhouette();
                 self.schedule_darkroom_render(cx);
@@ -1615,9 +1685,9 @@ impl AteljeApp {
             UndoAction::Recipe { photo_idx, prev } => {
                 if let Some(p) = self.photos.get_mut(photo_idx) {
                     let cur = p.recipe.clone();
-                    p.recipe = prev;
+                    p.recipe = *prev;
                     self.undo_stack
-                        .push(UndoAction::Recipe { photo_idx, prev: cur });
+                        .push(UndoAction::Recipe { photo_idx, prev: Box::new(cur) });
                 }
                 self.rebuild_mask_silhouette();
                 self.schedule_darkroom_render(cx);
@@ -1633,7 +1703,7 @@ impl AteljeApp {
         if let Some(p) = self.photos.get(photo_idx) {
             self.undo_stack.push(UndoAction::Recipe {
                 photo_idx,
-                prev: p.recipe.clone(),
+                prev: Box::new(p.recipe.clone()),
             });
             self.redo_stack.clear();
         }
@@ -1676,6 +1746,11 @@ impl AteljeApp {
             FaderKind::ColorTolerance => recipe.color_pick.tolerance = ((0.03 + t * 0.19) * 1000.0).round() / 1000.0,
             FaderKind::DoubleOpacity => recipe.double_exp.opacity = (t * 100.0).round() / 100.0,
             FaderKind::Rotation => recipe.crop_doc.rotation_deg = (((t * 30.0) - 15.0) * 10.0).round() / 10.0,
+            FaderKind::AiStrength => {
+                if let Some(ai) = &mut recipe.ai_edit {
+                    ai.strength = (t * 100.0).round() / 100.0;
+                }
+            }
         }
         if let Some(folder) = &self.current_folder {
             let _ = save_album_state(folder, &self.photos);
@@ -1809,61 +1884,6 @@ impl AteljeApp {
         self.schedule_darkroom_render(cx);
     }
 
-    pub fn is_auto_fix_active(&self, photo_idx: usize) -> bool {
-        let Some(p) = self.photos.get(photo_idx) else {
-            return false;
-        };
-        let t = &p.recipe.tone;
-        t.shadows > 8.0 || t.highlights < -8.0 || t.dehaze > 8.0
-    }
-
-    pub fn toggle_auto_fix(&mut self, cx: &mut Context<Self>) {
-        let Some(idx) = self.darkroom_photo_idx else {
-            return;
-        };
-        let active = self.is_auto_fix_active(idx);
-        self.push_recipe_undo(idx);
-        if active {
-            let t = &mut self.photos[idx].recipe.tone;
-            t.shadows = 0.0;
-            t.highlights = 0.0;
-            t.dehaze = 0.0;
-            t.vibrance = 0.0;
-        } else {
-            // Apply detected tone fixes, or balanced subtle studio lift
-            let issues = self.photos[idx].issues.clone();
-            let t = &mut self.photos[idx].recipe.tone;
-            let mut applied_any = false;
-            for iss in issues {
-                match iss.kind {
-                    IssueKind::LiftShadows { strength } => {
-                        t.shadows = strength;
-                        applied_any = true;
-                    }
-                    IssueKind::RecoverHighlights { strength } => {
-                        t.highlights = -strength;
-                        applied_any = true;
-                    }
-                    IssueKind::Dehaze { strength } => {
-                        t.dehaze = strength;
-                        applied_any = true;
-                    }
-                    _ => {}
-                }
-            }
-            if !applied_any {
-                t.shadows = 22.0;
-                t.highlights = -18.0;
-                t.dehaze = 14.0;
-                t.vibrance = 10.0;
-            }
-        }
-        if let Some(folder) = &self.current_folder {
-            let _ = save_album_state(folder, &self.photos);
-        }
-        self.schedule_darkroom_render(cx);
-    }
-
     pub fn toggle_ai_denoise(&mut self, cx: &mut Context<Self>) {
         let Some(idx) = self.darkroom_photo_idx else {
             return;
@@ -1907,6 +1927,9 @@ impl AteljeApp {
             FaderKind::ColorTolerance => recipe.color_pick.tolerance = 0.09,
             FaderKind::DoubleOpacity => recipe.double_exp.opacity = 0.55,
             FaderKind::Rotation => recipe.crop_doc.rotation_deg = 0.0,
+            FaderKind::AiStrength => {
+                recipe.ai_edit = None;
+            }
         }
         self.schedule_darkroom_render(cx);
     }
@@ -2125,6 +2148,136 @@ impl AteljeApp {
         self.mask_silhouette = Some(bgra_image_to_render_image(bgra));
     }
 
+    pub fn toggle_ai_studio_tool(&mut self, kind: AiEditKind, cx: &mut Context<Self>) {
+        let Some(photo_idx) = self.darkroom_photo_idx else {
+            return;
+        };
+        if self.ai_busy.is_some() {
+            return;
+        }
+        if self.photos[photo_idx]
+            .recipe
+            .ai_edit
+            .as_ref()
+            .is_some_and(|a| a.kind == kind && a.strength > 0.005)
+        {
+            self.clear_ai_edit(cx);
+            return;
+        }
+        self.run_ai_edit(kind, None, cx);
+    }
+
+    pub fn clear_ai_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(photo_idx) = self.darkroom_photo_idx else {
+            return;
+        };
+        if self.photos[photo_idx].recipe.ai_edit.is_none() {
+            return;
+        }
+        self.push_recipe_undo(photo_idx);
+        self.photos[photo_idx].recipe.ai_edit = None;
+        self.schedule_darkroom_render(cx);
+    }
+
+    pub fn submit_ai_prompt(&mut self, cx: &mut Context<Self>) {
+        let prompt = self.ai_prompt_text.trim().to_string();
+        if prompt.is_empty() || self.ai_busy.is_some() {
+            return;
+        }
+        self.ai_prompt_focused = false;
+        self.run_ai_edit(AiEditKind::CustomPrompt, Some(prompt), cx);
+    }
+
+    pub fn run_ai_edit(
+        &mut self,
+        kind: AiEditKind,
+        custom_prompt: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(photo_idx) = self.darkroom_photo_idx else {
+            return;
+        };
+        if self.ai_busy.is_some() {
+            return;
+        }
+        if !self.config.ai.has_flux2_edit() {
+            self.set_toast("FLUX.2-klein-4B GGUF or sd-cli not found", cx);
+            return;
+        }
+        let Some(base_src) = self.full_cache.get(&photo_idx).cloned() else {
+            self.set_toast("Waiting for full-resolution photo…", cx);
+            return;
+        };
+
+        // Chain onto active AI edit when running a different tool or follow-up prompt
+        let input_img = if let Some(prev_ai) = &self.photos[photo_idx].recipe.ai_edit
+            && prev_ai.kind != kind
+            && prev_ai.strength > 0.005
+            && let Some(prev_rgba) = self.ai_layer_cache.get(&prev_ai.result_path)
+        {
+            let blend_only = EditRecipe {
+                ai_edit: Some(prev_ai.clone()),
+                ..Default::default()
+            };
+            Arc::new(render_edited(&base_src, &blend_only, None, Some(prev_rgba), None))
+        } else {
+            base_src
+        };
+
+        let mask = self.photos[photo_idx].recipe.active_mask.clone();
+        let path = self.photos[photo_idx].path.clone();
+        let toolchain = self.config.ai.clone();
+        let vram_profile = self.config.vram_profile;
+        let out_dir = Config::data_dir().join("edits");
+        let tx = self.tx.clone();
+
+        let label = match (&kind, &custom_prompt) {
+            (AiEditKind::CustomPrompt, Some(p)) => {
+                let trimmed = p.trim();
+                let short: String = trimmed.chars().take(24).collect();
+                if trimmed.chars().count() > 24 {
+                    format!("{short}…")
+                } else {
+                    short
+                }
+            }
+            _ => kind.default_label().to_string(),
+        };
+        let strength = kind.default_strength();
+        self.ai_busy = Some(kind);
+        self.erase_menu_open = false;
+
+        let scope = if mask.is_some() { " (masked)" } else { "" };
+        self.set_toast(format!("Running {label}{scope} via FLUX.2 Vulkan…"), cx);
+
+        std::thread::spawn(move || {
+            let res = run_flux2_ai_edit(AiEditRequest {
+                src_path: &path,
+                src_img: &input_img,
+                kind,
+                custom_prompt: custom_prompt.as_deref(),
+                mask: mask.as_ref(),
+                toolchain: &toolchain,
+                vram_profile,
+                out_dir: &out_dir,
+            })
+            .and_then(|out_path| {
+                let loaded = image::open(&out_path)?.to_rgba8();
+                Ok((out_path, Arc::new(loaded)))
+            })
+            .map_err(|e| e.to_string());
+
+            let _ = tx.send(BgEvent::AiEditFinished {
+                photo_idx,
+                kind,
+                label,
+                strength,
+                result: res,
+            });
+        });
+        cx.notify();
+    }
+
     pub fn run_erase_object(&mut self, cx: &mut Context<Self>) {
         let Some(photo_idx) = self.darkroom_photo_idx else {
             return;
@@ -2222,7 +2375,14 @@ impl AteljeApp {
                     .as_ref()
                     .and_then(|p| image::open(p).ok())
                     .map(|i| i.to_rgba8());
-                let rendered = render_edited(&full, &photo.recipe, overlay.as_ref(), None);
+                let ai_layer = photo
+                    .recipe
+                    .ai_edit
+                    .as_ref()
+                    .and_then(|a| image::open(&a.result_path).ok())
+                    .map(|i| i.to_rgba8());
+                let rendered =
+                    render_edited(&full, &photo.recipe, overlay.as_ref(), ai_layer.as_ref(), None);
 
                 let stem = photo
                     .path
@@ -2336,7 +2496,9 @@ impl AteljeApp {
             return;
         }
         if key == "escape" {
-            if self.settings_open {
+            if self.ai_prompt_focused {
+                self.ai_prompt_focused = false;
+            } else if self.settings_open {
                 self.settings_open = false;
             } else if self.source_menu_open {
                 self.source_menu_open = false;
@@ -2352,6 +2514,47 @@ impl AteljeApp {
         }
 
         if self.settings_open || self.source_menu_open {
+            return;
+        }
+
+        if self.view == ViewMode::Darkroom && self.ai_prompt_focused {
+            if key == "enter" {
+                self.submit_ai_prompt(cx);
+                return;
+            }
+            if key == "backspace" {
+                if ctrl {
+                    self.ai_prompt_text.clear();
+                } else {
+                    self.ai_prompt_text.pop();
+                }
+                cx.notify();
+                return;
+            }
+            if ctrl && key == "v" {
+                if let Some(item) = cx.read_from_clipboard()
+                    && let Some(text) = item.text()
+                {
+                    let clean = text.replace(['\r', '\n'], " ");
+                    self.ai_prompt_text.push_str(&clean);
+                    cx.notify();
+                }
+                return;
+            }
+            if ctrl && key == "u" {
+                self.ai_prompt_text.clear();
+                cx.notify();
+                return;
+            }
+            if !ctrl
+                && !event.keystroke.modifiers.alt
+                && !event.keystroke.modifiers.platform
+                && let Some(ch) = &event.keystroke.key_char
+                && !ch.chars().any(|c| c.is_control())
+            {
+                self.ai_prompt_text.push_str(ch);
+                cx.notify();
+            }
             return;
         }
 

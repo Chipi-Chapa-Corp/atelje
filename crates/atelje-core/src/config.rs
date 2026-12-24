@@ -188,6 +188,12 @@ pub struct AiToolchain {
     pub flux_fill_gguf: Option<PathBuf>,
     pub flux_vae_path: Option<PathBuf>,
     pub removal_lora_path: Option<PathBuf>,
+    #[serde(default)]
+    pub flux2_klein_gguf: Option<PathBuf>,
+    #[serde(default)]
+    pub flux2_llm_gguf: Option<PathBuf>,
+    #[serde(default)]
+    pub flux2_vae_path: Option<PathBuf>,
     pub llama_server_path: Option<PathBuf>,
     pub qwen_vl_gguf: Option<PathBuf>,
 }
@@ -197,6 +203,7 @@ impl AiToolchain {
         let mut tool = Self::default();
         let mut search_roots = Vec::new();
         if let Some(data) = dirs::data_local_dir() {
+            search_roots.push(data.join("atelje"));
             search_roots.push(data.join("atelje/models"));
         }
         if let Some(home) = dirs::home_dir() {
@@ -219,6 +226,12 @@ impl AiToolchain {
                     tool.flux_vae_path = Some(p);
                 }
             }
+            if tool.flux2_vae_path.is_none() {
+                let p = root.join("models/flux2/flux2_ae.safetensors");
+                if p.exists() {
+                    tool.flux2_vae_path = Some(p);
+                }
+            }
             if tool.removal_lora_path.is_none() {
                 let p = root.join("models/loras/objectRemovalv1_r32.safetensors");
                 if p.exists() {
@@ -232,13 +245,28 @@ impl AiToolchain {
                 }
             }
         }
-        if tool.flux_fill_gguf.is_none()
-            && let Some(home) = dirs::home_dir()
-        {
+        if let Some(home) = dirs::home_dir() {
             let hf = home.join(".cache/huggingface/hub");
-            tool.flux_fill_gguf = find_file_with_suffix(&hf, "flux1-fill-dev-Q4_K_S.gguf")
-                .or_else(|| find_file_with_suffix(&hf, "FLUX.1-Fill-dev-Q4_K_S.gguf"));
-            tool.qwen_vl_gguf = find_file_with_suffix(&hf, "Qwen3-VL-4B-Instruct-Q4_K_M.gguf");
+            if tool.flux_fill_gguf.is_none() {
+                tool.flux_fill_gguf = find_file_with_suffix(&hf, "flux1-fill-dev-Q4_K_S.gguf")
+                    .or_else(|| find_file_with_suffix(&hf, "FLUX.1-Fill-dev-Q4_K_S.gguf"));
+            }
+            if tool.qwen_vl_gguf.is_none() {
+                tool.qwen_vl_gguf = find_file_with_suffix(&hf, "Qwen3-VL-4B-Instruct-Q4_K_M.gguf");
+            }
+            if tool.flux2_klein_gguf.is_none() {
+                tool.flux2_klein_gguf = find_file_with_suffix(&hf, "flux-2-klein-4b-Q8_0.gguf")
+                    .or_else(|| find_file_with_suffix(&hf, "flux-2-klein-4b-Q4_0.gguf"))
+                    .or_else(|| find_file_with_suffix(&hf, "flux-2-klein-4b-Q4_K_M.gguf"));
+            }
+            if tool.flux2_llm_gguf.is_none() {
+                tool.flux2_llm_gguf = find_file_with_suffix(&hf, "Qwen3-4B-Q4_K_M.gguf")
+                    .or_else(|| find_file_with_suffix(&hf, "Qwen3-4B-Q8_0.gguf"));
+            }
+            if tool.flux2_vae_path.is_none() {
+                let bfl = hf.join("models--black-forest-labs--FLUX.2-klein-4B/snapshots");
+                tool.flux2_vae_path = find_nested_file(&bfl, "vae", "diffusion_pytorch_model.safetensors");
+            }
         }
         tool
     }
@@ -248,6 +276,24 @@ impl AiToolchain {
             && self.flux_fill_gguf.is_some()
             && self.flux_vae_path.is_some()
     }
+
+    pub fn has_flux2_edit(&self) -> bool {
+        self.sd_cli_path.is_some()
+            && self.flux2_klein_gguf.is_some()
+            && self.flux2_llm_gguf.is_some()
+            && self.flux2_vae_path.is_some()
+    }
+}
+
+fn find_nested_file(snapshots_dir: &Path, sub: &str, filename: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(snapshots_dir).ok()?;
+    for entry in entries.flatten() {
+        let candidate = entry.path().join(sub).join(filename);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn find_file_with_suffix(root: &Path, filename: &str) -> Option<PathBuf> {
@@ -265,7 +311,7 @@ fn find_file_with_suffix(root: &Path, filename: &str) -> Option<PathBuf> {
             let depth_name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if depth_name.contains("flux")
                 || depth_name.contains("FLUX")
-                || depth_name.contains("Qwen3-VL")
+                || depth_name.contains("Qwen3")
                 || depth_name == "snapshots"
             {
                 if let Some(found) = find_file_with_suffix(&p, filename) {
@@ -381,7 +427,7 @@ impl Config {
         if path.exists() {
             let text = fs::read_to_string(path)?;
             if let Ok(mut cfg) = toml::from_str::<Self>(&text) {
-                if cfg.ai.sd_cli_path.is_none() {
+                if cfg.ai.sd_cli_path.is_none() || cfg.ai.flux2_klein_gguf.is_none() {
                     cfg.ai = AiToolchain::discover();
                 }
                 return Ok(cfg);

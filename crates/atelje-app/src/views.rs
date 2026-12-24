@@ -1,5 +1,5 @@
 use atelje_core::{
-    DocScanMode, HotkeyPreset, PhotoDecision, SourceKind, ThemeMode, VramProfile,
+    AiEditKind, DocScanMode, HotkeyPreset, PhotoDecision, SourceKind, ThemeMode, VramProfile,
     WindowControlsMode,
 };
 use gpui::prelude::*;
@@ -44,6 +44,15 @@ impl Render for AteljeApp {
         div()
             .id("atelje-root")
             .track_focus(&self.focus_handle)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.ai_prompt_focused {
+                        this.ai_prompt_focused = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_key_up(cx.listener(Self::handle_key_up))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
@@ -2727,6 +2736,75 @@ impl AteljeApp {
                                 .gap(px(4.))
                                 .child(
                                     div()
+                                        .id("ctx-deglare-opt")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.run_ai_edit(AiEditKind::DeGlare, None, cx);
+                                        }))
+                                        .cursor_pointer()
+                                        .h(px(40.))
+                                        .px(px(14.))
+                                        .rounded_full()
+                                        .hover(|s| s.bg(t.surface_highest()))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(icon("icons/glare.svg", px(16.), t.on_surface()))
+                                        .child(
+                                            div()
+                                                .text_size(px(14.))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(t.on_surface())
+                                                .child("De-glare in mask"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("ctx-deshadow-opt")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.run_ai_edit(AiEditKind::DeShadow, None, cx);
+                                        }))
+                                        .cursor_pointer()
+                                        .h(px(40.))
+                                        .px(px(14.))
+                                        .rounded_full()
+                                        .hover(|s| s.bg(t.surface_highest()))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(icon("icons/deshadow.svg", px(16.), t.on_surface()))
+                                        .child(
+                                            div()
+                                                .text_size(px(14.))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(t.on_surface())
+                                                .child("De-shadow in mask"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("ctx-ailight-opt")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.run_ai_edit(AiEditKind::AiLight, None, cx);
+                                        }))
+                                        .cursor_pointer()
+                                        .h(px(40.))
+                                        .px(px(14.))
+                                        .rounded_full()
+                                        .hover(|s| s.bg(t.surface_highest()))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(icon("icons/sparkles.svg", px(16.), t.on_surface()))
+                                        .child(
+                                            div()
+                                                .text_size(px(14.))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(t.on_surface())
+                                                .child("AI Light in mask"),
+                                        ),
+                                )
+                                .child(
+                                    div()
                                         .id("ctx-unblur-opt")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.run_local_unblur(cx);
@@ -2739,11 +2817,7 @@ impl AteljeApp {
                                         .flex()
                                         .items_center()
                                         .gap(px(8.))
-                                        .child(icon(
-                                            "icons/detail.svg",
-                                            px(16.),
-                                            theme::hex(0x72CE9C),
-                                        ))
+                                        .child(icon("icons/detail.svg", px(16.), t.on_surface()))
                                         .child(
                                             div()
                                                 .text_size(px(14.))
@@ -2927,7 +3001,16 @@ impl AteljeApp {
         let tone = &photo.recipe.tone;
         let has_mask = photo.recipe.active_mask.is_some();
         let mask_on = self.mask_tool_active || has_mask;
-        let auto_on = self.is_auto_fix_active(photo_idx);
+        let ai_edit = photo.recipe.ai_edit.clone();
+        let deglare_on = ai_edit
+            .as_ref()
+            .is_some_and(|a| a.kind == AiEditKind::DeGlare && a.strength > 0.005);
+        let deshadow_on = ai_edit
+            .as_ref()
+            .is_some_and(|a| a.kind == AiEditKind::DeShadow && a.strength > 0.005);
+        let ailight_on = ai_edit
+            .as_ref()
+            .is_some_and(|a| a.kind == AiEditKind::AiLight && a.strength > 0.005);
         let unblur_on = tone.detail > 5.0;
         let denoise_on = tone.denoise > 5.0;
         let doc_mode = photo.recipe.crop_doc.doc_scan;
@@ -2942,6 +3025,12 @@ impl AteljeApp {
                 None
             }
         });
+        let prompt_placeholder = if has_mask {
+            "Prompt in mask…"
+        } else {
+            "Prompt edit…"
+        };
+        let prompt_ready = !self.ai_prompt_text.trim().is_empty() && self.ai_busy.is_none();
 
         div()
             .id("tone-panel-scroll")
@@ -2951,7 +3040,7 @@ impl AteljeApp {
             .flex()
             .flex_col()
             .gap(px(14.))
-            // Always-accessible local AI Studio actions (2×2 M3E shape-morphing toggle buttons)
+            // Local AI Studio actions (3×2 M3E shape-morphing toggle buttons)
             .child(
                 div()
                     .flex()
@@ -2963,11 +3052,52 @@ impl AteljeApp {
                             .gap(px(8.))
                             .child(self.m3e_toggle_btn(
                                 t,
-                                "ai-auto-fix".into(),
+                                "ai-deglare".into(),
+                                "icons/glare.svg",
+                                if self.ai_busy == Some(AiEditKind::DeGlare) {
+                                    "Working…".into()
+                                } else {
+                                    "De-glare".into()
+                                },
+                                deglare_on,
+                                |this, _, _, cx| {
+                                    this.toggle_ai_studio_tool(AiEditKind::DeGlare, cx);
+                                },
+                                cx,
+                            ))
+                            .child(self.m3e_toggle_btn(
+                                t,
+                                "ai-deshadow".into(),
+                                "icons/deshadow.svg",
+                                if self.ai_busy == Some(AiEditKind::DeShadow) {
+                                    "Working…".into()
+                                } else {
+                                    "De-shadow".into()
+                                },
+                                deshadow_on,
+                                |this, _, _, cx| {
+                                    this.toggle_ai_studio_tool(AiEditKind::DeShadow, cx);
+                                },
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(self.m3e_toggle_btn(
+                                t,
+                                "ai-light".into(),
                                 "icons/sparkles.svg",
-                                "Auto Fix".into(),
-                                auto_on,
-                                |this, _, _, cx| this.toggle_auto_fix(cx),
+                                if self.ai_busy == Some(AiEditKind::AiLight) {
+                                    "Working…".into()
+                                } else {
+                                    "AI Light".into()
+                                },
+                                ailight_on,
+                                |this, _, _, cx| {
+                                    this.toggle_ai_studio_tool(AiEditKind::AiLight, cx);
+                                },
                                 cx,
                             ))
                             .child(self.m3e_toggle_btn(
@@ -3013,8 +3143,109 @@ impl AteljeApp {
                                 |this, _, _, cx| this.toggle_ai_denoise(cx),
                                 cx,
                             )),
+                    )
+                    // Natural-language FLUX.2 prompt pill (supports mask & UTF-8 typing)
+                    .child(
+                        div()
+                            .id("ai-prompt-pill")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.ai_prompt_focused = true;
+                                    cx.notify();
+                                }),
+                            )
+                            .cursor_text()
+                            .h(px(44.))
+                            .pl(px(14.))
+                            .pr(px(5.))
+                            .rounded_full()
+                            .bg(t.surface_high())
+                            .border_2()
+                            .border_color(if self.ai_prompt_focused {
+                                t.primary()
+                            } else {
+                                t.surface_high()
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if self.ai_prompt_text.is_empty() {
+                                        t.on_surface_variant()
+                                    } else {
+                                        t.on_surface()
+                                    })
+                                    .truncate()
+                                    .child(if self.ai_prompt_text.is_empty() {
+                                        if self.ai_prompt_focused {
+                                            "|".to_string()
+                                        } else {
+                                            prompt_placeholder.to_string()
+                                        }
+                                    } else if self.ai_prompt_focused {
+                                        format!("{}|", self.ai_prompt_text)
+                                    } else {
+                                        self.ai_prompt_text.clone()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("ai-prompt-run")
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.submit_ai_prompt(cx);
+                                    }))
+                                    .cursor_pointer()
+                                    .w(px(32.))
+                                    .h(px(32.))
+                                    .rounded_full()
+                                    .bg(if prompt_ready {
+                                        t.primary()
+                                    } else {
+                                        t.surface_highest()
+                                    })
+                                    .hover(|s| s.opacity(0.9))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon(
+                                        if self.ai_busy == Some(AiEditKind::CustomPrompt) {
+                                            "icons/sparkles.svg"
+                                        } else {
+                                            "icons/arrow-right.svg"
+                                        },
+                                        px(15.),
+                                        if prompt_ready {
+                                            t.on_primary()
+                                        } else {
+                                            t.on_surface_variant()
+                                        },
+                                    )),
+                            ),
                     ),
             )
+            .when_some(ai_edit, |col, layer| {
+                col.child(self.render_fader(
+                    t,
+                    FaderKind::AiStrength,
+                    "icons/sparkles.svg",
+                    layer.label,
+                    format!("{:.0}%", layer.strength * 100.0),
+                    layer.strength.clamp(0.0, 1.0),
+                    true,
+                    cx,
+                ))
+            })
             // Subtle divider
             .child(div().w_full().h(px(1.)).bg(t.surface_high()))
             // Authentic M3E Sliders directly on Side Sheet (no nested cards!)
@@ -3620,12 +3851,13 @@ impl AteljeApp {
         t: Theme,
         kind: FaderKind,
         icon_path: &'static str,
-        label: &'static str,
+        label: impl Into<SharedString>,
         value_text: String,
         norm: f32,
         active: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let label = label.into();
         let pct = norm.clamp(0.0, 1.0);
         let track_origin_x = 32.0f32; // 14px window padding + 18px Side Sheet padding
         let track_w = 300.0f32; // 336px Side Sheet - 36px horizontal padding
@@ -4829,10 +5061,14 @@ impl AteljeApp {
                             .pt(px(2.))
                             .text_size(px(14.))
                             .text_color(t.on_surface_variant())
-                            .child(if self.config.ai.has_flux_erase() {
-                                "FLUX.1-Fill Vulkan ready"
-                            } else {
-                                "Local inpaint active"
+                            .child(match (
+                                self.config.ai.has_flux2_edit(),
+                                self.config.ai.has_flux_erase(),
+                            ) {
+                                (true, true) => "FLUX.2 + FLUX.1 Vulkan ready",
+                                (true, false) => "FLUX.2 Vulkan ready",
+                                (false, true) => "FLUX.1-Fill Vulkan ready",
+                                (false, false) => "Local CPU fallback active",
                             })
                             .child(format!("Atelje {}", env!("CARGO_PKG_VERSION"))),
                     ),

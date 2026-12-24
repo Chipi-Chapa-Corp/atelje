@@ -24,9 +24,11 @@ pub use library::{
 };
 pub use metadata::{inject_jpeg_metadata, save_jpeg_preserving_metadata};
 pub use pipeline::{
-    BlendMode, ColorPickParams, CropDocParams, DocScanMode, DoubleExposureParams, EditRecipe,
-    MaskData, PickedColor, ToneParams, erase_masked_object, extract_loupe_crop, loupe_crop_rect,
-    render_edited, rgba_to_bgra, sample_average_color, segment_at_point,
+    AiEditKind, AiEditLayer, AiEditRequest, BlendMode, ColorPickParams, CropDocParams, DocScanMode,
+    DoubleExposureParams, EditRecipe, MaskData, PickedColor, ToneParams,
+    apply_detail_preserving_light_transfer, apply_oklab_color_anchor, erase_masked_object,
+    extract_loupe_crop, loupe_crop_rect, render_edited, rgba_to_bgra, run_flux2_ai_edit,
+    sample_average_color, segment_at_point,
 };
 pub use stacks::{
     DESCRIPTOR_DIM, PhotoAnalysis, PhotoStack, analyze_thumbnail, build_stacks, cosine_sim,

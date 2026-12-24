@@ -55,6 +55,8 @@ impl AssetSource for AteljeAssets {
             "icons/keyboard.svg" => Some(SVG_KEYBOARD),
             "icons/window.svg" => Some(SVG_WINDOW),
             "icons/reset.svg" => Some(SVG_RESET),
+            "icons/glare.svg" => Some(SVG_GLARE),
+            "icons/deshadow.svg" => Some(SVG_DESHADOW),
             _ => None,
         };
         Ok(data.map(|s| Cow::Borrowed(s.as_bytes())))
@@ -162,3 +164,7 @@ const SVG_KEYBOARD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0
 const SVG_WINDOW: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M3 9h18"/><path d="M8 6.5h.01M11 6.5h.01"/></svg>"#;
 
 const SVG_RESET: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></svg>"#;
+
+const SVG_GLARE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 20 18 4"/><path d="M4 16 12 4"/></svg>"#;
+
+const SVG_DESHADOW: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><path d="M12 4v16"/><path d="M12 12h8"/><path d="M12 8h6.8"/><path d="M12 16h6.8"/></svg>"#;

@@ -714,13 +714,7 @@ impl AteljeApp {
                                         .text_size(px(16.))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(save_fg)
-                                        .child(if self.save_busy {
-                                            "Saving…"
-                                        } else if dirty {
-                                            "Save •"
-                                        } else {
-                                            "Save"
-                                        }),
+                                        .child(if self.save_busy { "Saving…" } else { "Save" }),
                                 ),
                         )
                         .child(
@@ -2144,7 +2138,7 @@ impl AteljeApp {
         } else {
             14.0 + sidebar_w + 16.0
         };
-        let crop_pad = if is_crop_tab { 28.0 } else { 0.0 };
+        let crop_pad = if is_crop_tab { 32.0 } else { 0.0 };
         let stage_w = (viewport_w - left_offset - 16.0 - crop_pad).max(320.0);
         let stage_h = (viewport_h - header_h - 16.0 - crop_pad).max(260.0);
 
@@ -3756,6 +3750,19 @@ impl AteljeApp {
                             .rounded_full()
                             .bg(t.surface_high()),
                     )
+                    // Subtle center-zero dot underneath the active fill (cleanly covered when dragged, zero bite-mark!)
+                    .when(bipolar && !active, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(11.))
+                                .left(px(track_w * 0.5 - 2.0))
+                                .w(px(4.))
+                                .h(px(4.))
+                                .rounded_full()
+                                .bg(t.on_surface_variant()),
+                        )
+                    })
                     // Active theme-primary rounded pill segment
                     .when(fill_w > 0.004, |el| {
                         el.child(
@@ -3771,19 +3778,6 @@ impl AteljeApp {
                                 } else {
                                     t.surface_highest()
                                 }),
-                        )
-                    })
-                    // M3E center stop-indicator dot on bipolar sliders
-                    .when(bipolar, |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .top(px(11.))
-                                .left(px(track_w * 0.5 - 2.0))
-                                .w(px(4.))
-                                .h(px(4.))
-                                .rounded_full()
-                                .bg(t.surface_low()),
                         )
                     })
                     // Signature M3E vertical pill handle with crisp surface_low gap

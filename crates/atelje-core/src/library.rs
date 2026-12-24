@@ -51,6 +51,7 @@ pub struct AlbumSource {
 pub struct PhotoItem {
     pub id: usize,
     pub path: PathBuf,
+    pub remote_url: Option<String>,
     pub file_name: String,
     pub width: u32,
     pub height: u32,
@@ -155,6 +156,7 @@ pub fn scan_folder(folder: &Path) -> Result<Vec<PhotoItem>> {
             Some(PhotoItem {
                 id: idx,
                 path,
+                remote_url: None,
                 file_name,
                 width,
                 height,

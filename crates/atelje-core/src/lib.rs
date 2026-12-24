@@ -1,4 +1,5 @@
 pub mod config;
+pub mod gphotos;
 pub mod hct;
 pub mod inspector;
 pub mod library;
@@ -9,6 +10,7 @@ pub use config::{
     AiToolchain, Config, GpuInfo, HotkeyMap, HotkeyPreset, ThemeMode, VramProfile,
     WindowControlsMode,
 };
+pub use gphotos::{GPhotosAlbum, GPhotosBenchStats, GPhotosClient, GPhotosMediaItem};
 pub use hct::{M3Scheme, extract_seed_rgb, hsl_to_u32, rgb_to_hsl};
 pub use inspector::{IssueKind, PhotoIssue, inspect_thumbnail};
 pub use library::{

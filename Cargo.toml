@@ -20,13 +20,16 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.10", features =
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "bmp", "tiff"] }
 imagesize = "0.15"
 rayon = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "cookies", "rustls-tls", "gzip", "deflate", "http2"] }
 rfd = "0.17"
+rusqlite = { version = "0.38", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 smallvec = "1"
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+url = "2"
 
 [profile.dev]
 debug = "limited"

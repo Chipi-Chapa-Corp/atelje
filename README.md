@@ -41,7 +41,7 @@
 - **Material 3 Expressive & Dynamic Color** — Pure tonal surfaces with zero visual clutter and dynamic HCT palettes adapted from your album and active photo.
 - **Interactive masks & local-AI retouching** — Click to segment objects, refine with brush or invert, apply masked tone adjustments, erase objects via native Vulkan `FLUX.1-Fill` (or fast local inpainting), selective B&W color pick, double exposure, horizon straightening, and document scanning.
 - **Auto-Inspector** — Flags real haze, horizon tilt, blown highlights, crushed shadows, high-ISO noise, and document pages as one-click assist pills.
-- **Phone & folder sources** — Open any local directory or browse and sync albums directly from an Android phone over USB (ADB).
+- **Google Photos, phone & local folders** — Browse Google Photos albums directly from your signed-in browser session (with local thumbnail caching and on-demand high-res fetching), sync Android albums over USB (ADB), or open any local directory.
 - **Native & fast** — Built in pure Rust with GPUI (zero Python, zero Electron) with automatic GPU VRAM detection (`Lazy / Hybrid / Speed`).
 
 ## Build from source

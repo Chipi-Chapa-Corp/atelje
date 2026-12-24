@@ -18,7 +18,7 @@ use gpui::{
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::MakeWriter;
 
-use crate::app::AteljeApp;
+use crate::app::{AteljeApp, StartupAction};
 use crate::icons::AteljeAssets;
 
 #[derive(Clone)]
@@ -93,15 +93,40 @@ fn init_logging() {
 }
 
 fn main() -> Result<()> {
-    let args: Vec<_> = std::env::args_os().collect();
-    if args.len() == 2 && matches!(args[1].to_str(), Some("--version" | "-V")) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() == 1 && matches!(args[0].as_str(), "--version" | "-V") {
         println!("Atelje {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
 
     init_logging();
 
-    let initial_dir = std::env::args().nth(1).map(PathBuf::from);
+    let mut startup = StartupAction::Default;
+    let mut bench_out: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--gphotos-largest" => startup = StartupAction::OpenGPhotosLargest,
+            "--gphotos" => {
+                if let Some(title) = args.get(i + 1) {
+                    startup = StartupAction::OpenGPhotosAlbum(title.clone());
+                    i += 1;
+                }
+            }
+            "--bench-out" => {
+                if let Some(path) = args.get(i + 1) {
+                    bench_out = Some(PathBuf::from(path));
+                    i += 1;
+                }
+            }
+            other if !other.starts_with('-') => {
+                startup = StartupAction::OpenFolder(PathBuf::from(other));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
     let app = gpui_platform::application().with_assets(AteljeAssets);
     app.run(move |cx| {
         let bounds = Bounds::centered(
@@ -130,9 +155,10 @@ fn main() -> Result<()> {
             ..Default::default()
         };
 
-        let dir = initial_dir.clone();
+        let startup = startup.clone();
+        let bench_out = bench_out.clone();
         cx.open_window(options, move |window, cx| {
-            cx.new(|cx| AteljeApp::new(dir, window, cx))
+            cx.new(|cx| AteljeApp::new(startup, bench_out, window, cx))
         })
         .expect("failed opening Atelje window");
     });

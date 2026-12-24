@@ -272,6 +272,7 @@ mod tests {
         PhotoItem {
             id,
             path: PathBuf::from(format!("p{id}.jpg")),
+            remote_url: None,
             file_name: format!("p{id}.jpg"),
             width: 1200,
             height: 900,

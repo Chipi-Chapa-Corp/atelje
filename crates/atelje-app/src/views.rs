@@ -136,6 +136,12 @@ impl AteljeApp {
                                 this.settings_open = false;
                                 if this.source_menu_open {
                                     this.refresh_adb_devices();
+                                    if this.gphotos_client.is_none()
+                                        && !this.gphotos_connecting
+                                        && this.gphotos_error.is_none()
+                                    {
+                                        this.connect_google_photos(cx);
+                                    }
                                 }
                                 cx.notify();
                             }))
@@ -571,7 +577,7 @@ impl AteljeApp {
                         .text_base()
                         .font_weight(FontWeight::BOLD)
                         .text_color(t.on_surface())
-                        .child("Grouping bursts & inspecting photos…"),
+                        .child(self.loading_status.clone()),
                 )
                 .into_any_element();
         }
@@ -684,7 +690,11 @@ impl AteljeApp {
                             .iter()
                             .all(|&i| self.photos[i].decision == PhotoDecision::Dropped);
                         let tile_w = row_h * aspect;
-                        let thumb = self.thumbs.get(&shown_idx).cloned();
+                        let thumb = self
+                            .thumbs
+                            .get(&shown_idx)
+                            .or_else(|| self.thumbs.get(&stack.best_idx))
+                            .cloned();
                         let stack_len = stack.len();
 
                         let mut card = div()
@@ -701,6 +711,9 @@ impl AteljeApp {
                             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
                                 let changed_hover = this.hovered_stack != Some(s_idx);
                                 this.hovered_stack = Some(s_idx);
+                                if changed_hover && stack_len > 1 {
+                                    this.ensure_stack_thumbs_loaded(s_idx);
+                                }
                                 if stack_len > 1 {
                                     // Smooth live skimming across stack frames by horizontal cursor offset
                                     let x_px = f32::from(ev.position.x);
@@ -2170,6 +2183,16 @@ impl AteljeApp {
             })
             .collect();
 
+        let gphotos_albums = self.gphotos_albums.clone();
+        let gphotos_connected = self.gphotos_client.is_some();
+        let gphotos_connecting = self.gphotos_connecting;
+        let gphotos_account = self
+            .gphotos_client
+            .as_ref()
+            .map(|c| c.account().to_string())
+            .unwrap_or_default();
+        let gphotos_error = self.gphotos_error.clone();
+
         div()
             .id("source-popover-backdrop")
             .on_click(cx.listener(|this, _, _, cx| {
@@ -2185,7 +2208,7 @@ impl AteljeApp {
                     .absolute()
                     .top(px(50.))
                     .left(px(12.))
-                    .w(px(300.))
+                    .w(px(320.))
                     .p(px(12.))
                     .rounded(px(22.))
                     .bg(t.surface_container())
@@ -2211,6 +2234,111 @@ impl AteljeApp {
                             .child(icon("icons/folder.svg", px(15.), t.on_primary()))
                             .child("Open local folder…"),
                     )
+                    .when(!gphotos_connected, |el| {
+                        let label = if gphotos_connecting {
+                            "Connecting Google Photos…".to_string()
+                        } else if gphotos_error.is_some() {
+                            "Retry Google Photos".to_string()
+                        } else {
+                            "Connect Google Photos".to_string()
+                        };
+                        el.child(
+                            div()
+                                .id("pop-connect-gphotos")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.connect_google_photos(cx);
+                                }))
+                                .cursor_pointer()
+                                .h(px(36.))
+                                .px(px(12.))
+                                .rounded_full()
+                                .bg(t.surface_high())
+                                .hover(|s| s.bg(t.surface_highest()))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(icon("icons/cloud.svg", px(14.), t.primary()))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(t.on_surface())
+                                        .child(label),
+                                ),
+                        )
+                    })
+                    .when(gphotos_connected, |el| {
+                        el.child(
+                            div()
+                                .px(px(8.))
+                                .pt(px(2.))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(icon("icons/cloud.svg", px(13.), t.primary()))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(t.on_surface())
+                                                .child("Google Photos"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(t.on_surface_variant())
+                                        .child(gphotos_account),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("gphotos-album-scroll")
+                                .max_h(px(230.))
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .children(gphotos_albums.into_iter().enumerate().map(|(i, alb)| {
+                                    let count_str = alb.item_count.to_string();
+                                    let title = alb.title.clone();
+                                    div()
+                                        .id(SharedString::from(format!("gp-alb-{i}")))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_gphotos_album(alb.clone(), cx);
+                                        }))
+                                        .cursor_pointer()
+                                        .h(px(34.))
+                                        .px(px(10.))
+                                        .rounded_full()
+                                        .hover(|s| s.bg(t.surface_high()))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.on_surface())
+                                                .truncate()
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(t.on_surface_variant())
+                                                .child(count_str),
+                                        )
+                                })),
+                        )
+                    })
                     .children(adb_rows.into_iter().map(|(serial, model, alb)| {
                         let s = serial.clone();
                         let a = alb.clone();

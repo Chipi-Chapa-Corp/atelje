@@ -8,7 +8,6 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::config::AiToolchain;
-use crate::hct::rgb_to_hsl;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -87,20 +86,50 @@ impl ToneParams {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PickedColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl PickedColor {
+    pub fn to_u32(self) -> u32 {
+        ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
+    }
+}
+
+fn default_color_tolerance() -> f32 {
+    0.09
+}
+
+fn default_picker_radius() -> u32 {
+    14
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ColorPickParams {
-    pub enabled: bool,
-    pub picked_hues: Vec<f32>,
-    pub tolerance_deg: f32,
+    #[serde(default)]
+    pub picked_colors: Vec<PickedColor>,
+    #[serde(default = "default_color_tolerance")]
+    pub tolerance: f32,
+    #[serde(default = "default_picker_radius")]
+    pub sample_radius: u32,
 }
 
 impl Default for ColorPickParams {
     fn default() -> Self {
         Self {
-            enabled: false,
-            picked_hues: Vec::new(),
-            tolerance_deg: 28.0,
+            picked_colors: Vec::new(),
+            tolerance: default_color_tolerance(),
+            sample_radius: default_picker_radius(),
         }
+    }
+}
+
+impl ColorPickParams {
+    pub fn is_active(&self) -> bool {
+        !self.picked_colors.is_empty()
     }
 }
 
@@ -123,6 +152,8 @@ impl Default for DoubleExposureParams {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct CropDocParams {
+    #[serde(default)]
+    pub quarter_turns: u8,
     pub rotation_deg: f32,
     pub doc_scan: DocScanMode,
 }
@@ -237,20 +268,81 @@ pub struct EditRecipe {
 impl EditRecipe {
     pub fn is_identity(&self) -> bool {
         self.tone.is_identity()
-            && !self.color_pick.enabled
+            && !self.color_pick.is_active()
             && self.double_exp.overlay_path.is_none()
+            && self.crop_doc.quarter_turns.is_multiple_of(4)
             && self.crop_doc.rotation_deg.abs() < 0.05
             && self.crop_doc.doc_scan == DocScanMode::Off
             && self.erased_override.is_none()
     }
 }
 
+/// Samples a Gaussian-weighted average RGB color inside a circular disk of `radius_px` around `(u, v)`.
+pub fn sample_average_color(src: &RgbaImage, u: f32, v: f32, radius_px: u32) -> PickedColor {
+    let w = src.width().max(1) as i32;
+    let h = src.height().max(1) as i32;
+    let cx = (u.clamp(0.0, 1.0) * (w - 1) as f32).round() as i32;
+    let cy = (v.clamp(0.0, 1.0) * (h - 1) as f32).round() as i32;
+    let r = (radius_px as i32).clamp(1, 64);
+    let r2 = (r * r) as f32;
+    let sigma2 = (r2 * 0.45).max(1.0);
+
+    let mut sr = 0.0f32;
+    let mut sg = 0.0f32;
+    let mut sb = 0.0f32;
+    let mut sw = 0.0f32;
+    for dy in -r..=r {
+        let yy = (cy + dy).clamp(0, h - 1) as u32;
+        for dx in -r..=r {
+            let d2 = (dx * dx + dy * dy) as f32;
+            if d2 > r2 {
+                continue;
+            }
+            let xx = (cx + dx).clamp(0, w - 1) as u32;
+            let p = src.get_pixel(xx, yy);
+            let wgt = (-d2 / (2.0 * sigma2)).exp();
+            sr += p[0] as f32 * wgt;
+            sg += p[1] as f32 * wgt;
+            sb += p[2] as f32 * wgt;
+            sw += wgt;
+        }
+    }
+    let inv = 1.0 / sw.max(1e-5);
+    PickedColor {
+        r: (sr * inv).round().clamp(0.0, 255.0) as u8,
+        g: (sg * inv).round().clamp(0.0, 255.0) as u8,
+        b: (sb * inv).round().clamp(0.0, 255.0) as u8,
+    }
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn rgb_to_oklab(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let lr = srgb_to_linear(r);
+    let lg = srgb_to_linear(g);
+    let lb = srgb_to_linear(b);
+    let l = (0.41222146 * lr + 0.53633255 * lg + 0.051445995 * lb).cbrt();
+    let m = (0.2119035 * lr + 0.6806995 * lg + 0.10739696 * lb).cbrt();
+    let s = (0.08830246 * lr + 0.28171885 * lg + 0.6299787 * lb).cbrt();
+    (
+        0.21045426 * l + 0.7936178 * m - 0.004072047 * s,
+        1.9779985 * l - 2.4285922 * m + 0.4505937 * s,
+        0.025904037 * l + 0.78277177 * m - 0.80867577 * s,
+    )
+}
+
 /// Interactive color + edge-aware segmentation at normalized coordinates `(u, v)`.
-/// Produces a smooth feathered object mask in < 5ms pure Rust (zero Python).
+/// Produces a crisp, smooth anti-aliased object mask in < 6ms pure Rust.
 pub fn segment_at_point(src: &RgbaImage, u: f32, v: f32) -> MaskData {
-    let mw = 192u32.min(src.width().max(1));
+    let mw = 288u32.min(src.width().max(1));
     let mh = ((mw as f32 * src.height() as f32 / src.width().max(1) as f32).round() as u32)
-        .clamp(48, 256);
+        .clamp(64, 384);
     let small = image::imageops::resize(src, mw, mh, image::imageops::FilterType::Triangle);
 
     let sx = ((u.clamp(0.0, 1.0)) * (mw - 1) as f32).round() as i32;
@@ -328,8 +420,8 @@ pub fn segment_at_point(src: &RgbaImage, u: f32, v: f32) -> MaskData {
         }
     }
 
-    // Morphological closing + 1-pass box feather for crisp, clean organic silhouette
-    let closed = dilate_mask(&alpha, w, h, 2);
+    // Tight morphological closing + soft 1px feather for sleek silhouette
+    let closed = dilate_mask(&alpha, w, h, 1);
     let closed = erode_mask(&closed, w, h, 1);
     let feathered = box_blur_mask(&closed, w, h, 1);
 
@@ -404,11 +496,15 @@ pub fn render_edited(
     overlay: Option<&RgbaImage>,
     show_mask_tint: Option<u32>,
 ) -> RgbaImage {
-    let mut img = if recipe.crop_doc.rotation_deg.abs() >= 0.05 {
-        rotate_auto_crop(src, recipe.crop_doc.rotation_deg)
-    } else {
-        src.clone()
+    let mut img = match recipe.crop_doc.quarter_turns % 4 {
+        1 => image::imageops::rotate90(src),
+        2 => image::imageops::rotate180(src),
+        3 => image::imageops::rotate270(src),
+        _ => src.clone(),
     };
+    if recipe.crop_doc.rotation_deg.abs() >= 0.05 {
+        img = rotate_auto_crop(&img, recipe.crop_doc.rotation_deg);
+    }
 
     let w = img.width() as usize;
     let h = img.height() as usize;
@@ -429,11 +525,20 @@ pub fn render_edited(
     let mask = recipe.active_mask.as_ref();
 
     let needs_pixel_pass = !tone.is_identity()
-        || color_pick.enabled
+        || color_pick.is_active()
         || overlay.is_some()
         || show_mask_tint.is_some();
 
     if needs_pixel_pass {
+        let picked_oklab: Vec<(f32, f32, f32, f32)> = color_pick
+            .picked_colors
+            .iter()
+            .map(|c| {
+                let (l, a, b) = rgb_to_oklab(c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0);
+                let chroma = (a * a + b * b).sqrt();
+                (l, a, b, chroma)
+            })
+            .collect();
         let resized_overlay = overlay.map(|ov| {
             if ov.width() == img.width() && ov.height() == img.height() {
                 ov.clone()
@@ -504,17 +609,32 @@ pub fn render_edited(
                     b = (l2 + (b - l2) * boost).clamp(0.0, 1.0);
                 }
 
-                // Selective Color Pick (desaturate non-picked hues smoothly to B&W)
-                if color_pick.enabled && !color_pick.picked_hues.is_empty() {
-                    let (hue, sat, _) = rgb_to_hsl(r, g, b);
+                // Perceptual OKLab Selective Color Pick (hue-gated + tight OKLab tolerance)
+                if !picked_oklab.is_empty() {
+                    let (pl, pa, pb) = rgb_to_oklab(r, g, b);
+                    let p_chroma = (pa * pa + pb * pb).sqrt();
+                    let tol = color_pick.tolerance.clamp(0.025, 0.22);
                     let mut keep = 0.0f32;
-                    for &target_h in &color_pick.picked_hues {
-                        let diff = ((hue - target_h).abs())
-                            .min(360.0 - (hue - target_h).abs());
-                        let w_h = (1.0 - (diff / color_pick.tolerance_deg.max(6.0))).clamp(0.0, 1.0);
-                        keep = keep.max(w_h);
+                    for &(tl, ta, tb, t_chroma) in &picked_oklab {
+                        let dl = (pl - tl) * 0.35;
+                        let da = pa - ta;
+                        let db = pb - tb;
+                        let dist = (dl * dl + da * da + db * db).sqrt();
+                        let t = (1.0 - (dist / tol)).clamp(0.0, 1.0);
+                        let mut w_c = t * t * (3.0 - 2.0 * t);
+                        if t_chroma > 0.02 {
+                            let chroma_gate = ((p_chroma - 0.012) / 0.028).clamp(0.0, 1.0);
+                            // Hue direction gate prevents warm/opposite tones bleeding into cool picks
+                            let cos_hue = if p_chroma > 1e-4 {
+                                (pa * ta + pb * tb) / (p_chroma * t_chroma)
+                            } else {
+                                -1.0
+                            };
+                            let hue_gate = ((cos_hue - 0.55) / 0.40).clamp(0.0, 1.0);
+                            w_c *= chroma_gate * hue_gate;
+                        }
+                        keep = keep.max(w_c);
                     }
-                    let keep = (keep * (sat * 3.5).clamp(0.0, 1.0)).clamp(0.0, 1.0);
                     let bw = 0.299 * r + 0.587 * g + 0.114 * b;
                     r = bw + (r - bw) * keep;
                     g = bw + (g - bw) * keep;
@@ -540,32 +660,29 @@ pub fn render_edited(
                     b = b + (bb - b) * op;
                 }
 
-                // Optional live warm M3 Expressive matte mask overlay + luminous cream rim
+                // Subtle translucent tint + razor-thin 1px anti-aliased hairline rim
                 if let (Some(tint_rgb), Some(mk)) = (show_mask_tint, mask) {
                     let tr = ((tint_rgb >> 16) & 0xFF) as f32 / 255.0;
                     let tg = ((tint_rgb >> 8) & 0xFF) as f32 / 255.0;
                     let tb = (tint_rgb & 0xFF) as f32 / 255.0;
-                    let du = 2.0 / w.max(1) as f32;
-                    let dv = 2.0 / h.max(1) as f32;
+                    let du = 1.0 / w.max(1) as f32;
+                    let dv = 1.0 / h.max(1) as f32;
                     let m_c = mk.sample(u, v);
                     let m_l = mk.sample(u - du, v);
                     let m_r = mk.sample(u + du, v);
                     let m_u = mk.sample(u, v - dv);
                     let m_d = mk.sample(u, v + dv);
-                    let edge = ((m_c - m_l).abs()
-                        + (m_c - m_r).abs()
-                        + (m_c - m_u).abs()
-                        + (m_c - m_d).abs())
-                    .clamp(0.0, 1.0);
-                    let fill_a = m_c * 0.28;
+                    let grad = ((m_r - m_l).powi(2) + (m_d - m_u).powi(2)).sqrt();
+                    let band = (-((m_c - 0.5) / 0.14).powi(2)).exp();
+                    let fill_a = m_c * 0.14;
                     r = r * (1.0 - fill_a) + tr * fill_a;
                     g = g * (1.0 - fill_a) + tg * fill_a;
                     b = b * (1.0 - fill_a) + tb * fill_a;
-                    if edge > 0.22 {
-                        let ea = (edge * 1.15).clamp(0.0, 0.95);
-                        r = r * (1.0 - ea) + 1.0 * ea;
-                        g = g * (1.0 - ea) + 0.95 * ea;
-                        b = b * (1.0 - ea) + 0.84 * ea;
+                    let rim_a = (band * (grad * 5.0).clamp(0.0, 1.0) * 0.72).clamp(0.0, 0.72);
+                    if rim_a > 0.02 {
+                        r = r * (1.0 - rim_a) + 0.96 * rim_a;
+                        g = g * (1.0 - rim_a) + 0.96 * rim_a;
+                        b = b * (1.0 - rim_a) + 0.98 * rim_a;
                     }
                 }
 
@@ -1091,5 +1208,39 @@ mod tests {
         assert!(u0 >= 0.0 && v0 >= 0.0 && u0 + uw <= 1.001 && v0 + vh <= 1.001);
         let (_, _, uw4, _) = loupe_crop_rect(1800, 1200, 0.99, 0.99, 4.0, 440.0 / 260.0);
         assert!((uw4 - 0.25).abs() < 0.01);
+    }
+
+    #[test]
+    fn sample_average_color_and_oklab_color_pick_isolate_target_only() {
+        let mut img = RgbaImage::new(40, 20);
+        for y in 0..20 {
+            for x in 0..40 {
+                let px = if x < 20 {
+                    Rgba([210, 40, 45, 255])
+                } else {
+                    Rgba([40, 100, 220, 255])
+                };
+                img.put_pixel(x, y, px);
+            }
+        }
+        let red = sample_average_color(&img, 0.25, 0.5, 6);
+        assert!(red.r > 190 && red.b < 60);
+        let mut recipe = EditRecipe::default();
+        recipe.color_pick.picked_colors.push(red);
+        let out = render_edited(&img, &recipe, None, None);
+        let p_red = out.get_pixel(10, 10);
+        let p_blue = out.get_pixel(30, 10);
+        // Red stays vivid, blue turns grayscale (R ≈ G ≈ B)
+        assert!(p_red[0] > 180 && p_red[2] < 60);
+        assert!((p_blue[0] as i32 - p_blue[2] as i32).abs() <= 2);
+    }
+
+    #[test]
+    fn quarter_turns_rotates_dimensions_losslessly() {
+        let img = RgbaImage::new(30, 12);
+        let mut recipe = EditRecipe::default();
+        recipe.crop_doc.quarter_turns = 1;
+        let out = render_edited(&img, &recipe, None, None);
+        assert_eq!((out.width(), out.height()), (12, 30));
     }
 }

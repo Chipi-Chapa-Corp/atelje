@@ -117,9 +117,102 @@ pub fn is_supported_image(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+#[derive(Debug, Clone)]
+pub struct SubfolderEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub photo_count: usize,
+    pub cover_path: Option<PathBuf>,
+}
+
+pub fn scan_subfolders(folder: &Path) -> Vec<SubfolderEntry> {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if p.is_dir() && !name.starts_with('.') {
+                Some((name, p))
+            } else {
+                None
+            }
+        })
+        .collect();
+    dirs.sort_by_key(|a| a.0.to_lowercase());
+
+    dirs.into_par_iter()
+        .filter_map(|(name, path)| {
+            let mut count = 0usize;
+            let mut cover: Option<PathBuf> = None;
+            count_images_recursive(&path, 0, &mut count, &mut cover);
+            if count > 0 || has_non_hidden_subdir(&path) {
+                Some(SubfolderEntry {
+                    name,
+                    path,
+                    photo_count: count,
+                    cover_path: cover,
+                })
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn has_non_hidden_subdir(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.path().is_dir() && !e.file_name().to_string_lossy().starts_with('.')
+    })
+}
+
+fn count_images_recursive(
+    dir: &Path,
+    depth: usize,
+    count: &mut usize,
+    cover: &mut Option<PathBuf>,
+) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        if p.is_file() && is_supported_image(&p) {
+            *count += 1;
+            if cover.is_none() {
+                *cover = Some(p);
+            }
+        } else if p.is_dir() && depth < 3 {
+            count_images_recursive(&p, depth + 1, count, cover);
+        }
+    }
+}
+
 pub fn scan_folder(folder: &Path) -> Result<Vec<PhotoItem>> {
     let mut files = Vec::new();
-    collect_images(folder, 0, &mut files);
+    let Ok(entries) = fs::read_dir(folder) else {
+        return Ok(Vec::new());
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        if p.is_file() && is_supported_image(&p) {
+            files.push(p);
+        }
+    }
     files.sort();
 
     let sidecar = AlbumSidecar::load(folder);
@@ -184,28 +277,6 @@ pub fn scan_folder(folder: &Path) -> Result<Vec<PhotoItem>> {
         item.stack_id = idx;
     }
     Ok(items)
-}
-
-fn collect_images(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    if depth > 4 {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str.starts_with('.') {
-            continue;
-        }
-        if p.is_file() && is_supported_image(&p) {
-            out.push(p);
-        } else if p.is_dir() && depth < 2 {
-            collect_images(&p, depth + 1, out);
-        }
-    }
 }
 
 pub fn save_album_state(folder: &Path, photos: &[PhotoItem]) -> Result<()> {

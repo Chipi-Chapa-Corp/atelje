@@ -7,11 +7,11 @@ use std::time::{Duration, Instant};
 use atelje_core::{
     AdbDevice, AlbumDiskCache, CachedPhotoMeta, Config, DESCRIPTOR_DIM, DocScanMode, EditRecipe,
     GPhotosAlbum, GPhotosClient, GpuInfo, HotkeyMap, HotkeyPreset, IssueKind, M3Scheme, MaskData,
-    PhotoDecision, PhotoItem, PhotoStack, SourceKind, ThemeMode, VramProfile, WindowControlsMode,
-    analyze_thumbnail, apply_cull_to_trash, build_stacks, detect_adb_devices, erase_masked_object,
-    extract_loupe_crop, extract_seed_rgb, inspect_thumbnail, load_album_cache, render_edited,
-    rgb_to_hsl, rgba_to_bgra, save_album_cache, save_album_state, scan_folder, segment_at_point,
-    sync_adb_album,
+    PhotoDecision, PhotoItem, PhotoStack, SourceKind, SubfolderEntry, ThemeMode, VramProfile,
+    WindowControlsMode, analyze_thumbnail, apply_cull_to_trash, build_stacks, detect_adb_devices,
+    erase_masked_object, extract_loupe_crop, extract_seed_rgb, inspect_thumbnail, load_album_cache,
+    render_edited, rgba_to_bgra, sample_average_color, save_album_cache, save_album_state,
+    scan_folder, scan_subfolders, segment_at_point, sync_adb_album,
 };
 use gpui::{
     Context, FocusHandle, Focusable, KeyDownEvent, KeyUpEvent, RenderImage, ScrollHandle, Window,
@@ -92,6 +92,7 @@ pub enum FaderKind {
     Denoise,
     Detail,
     Vibrance,
+    ColorRadius,
     ColorTolerance,
     DoubleOpacity,
     Rotation,
@@ -135,9 +136,15 @@ pub enum BgEvent {
         source_kind: SourceKind,
         photos: Vec<PhotoItem>,
         stacks: Vec<PhotoStack>,
+        subfolders: Vec<SubfolderEntry>,
+        subfolder_covers: Vec<(PathBuf, Arc<RenderImage>)>,
         seed_rgb: u32,
         thumbs: Vec<(usize, Arc<RenderImage>)>,
         bench: Option<Box<LoadBenchMetrics>>,
+    },
+    PicturesSubfoldersReady {
+        folders: Vec<SubfolderEntry>,
+        covers: Vec<(PathBuf, Arc<RenderImage>)>,
     },
     GPhotosConnected {
         client: Arc<GPhotosClient>,
@@ -193,6 +200,10 @@ pub struct AteljeApp {
 
     pub photos: Vec<PhotoItem>,
     pub stacks: Vec<PhotoStack>,
+    pub subfolders: Vec<SubfolderEntry>,
+    pub subfolder_covers: HashMap<PathBuf, Arc<RenderImage>>,
+    pub pictures_subfolders: Vec<SubfolderEntry>,
+    pub pictures_covers: HashMap<PathBuf, Arc<RenderImage>>,
     pub thumbs: HashMap<usize, Arc<RenderImage>>,
     thumbs_order: VecDeque<usize>,
     pending_thumb_decodes: HashSet<usize>,
@@ -235,8 +246,14 @@ pub struct AteljeApp {
     pub darkroom_edited: Option<Arc<RenderImage>>,
     pub darkroom_generation: u64,
     pub mask_silhouette: Option<Arc<RenderImage>>,
+    pub mask_tool_active: bool,
     pub mask_brush_mode: MaskBrushMode,
     pub show_mask_overlay: bool,
+    pub color_pick_cursor: Option<(f32, f32)>,
+    pub darkroom_zoom: f32,
+    pub darkroom_pan: (f32, f32),
+    pub dragging_pan: bool,
+    pub pan_last_pos: (f32, f32),
     pub erase_menu_open: bool,
     pub erase_busy: bool,
     pub split_compare: bool,
@@ -323,6 +340,10 @@ impl AteljeApp {
             album_name: "Open Folder".into(),
             photos: Vec::new(),
             stacks: Vec::new(),
+            subfolders: Vec::new(),
+            subfolder_covers: HashMap::new(),
+            pictures_subfolders: Vec::new(),
+            pictures_covers: HashMap::new(),
             thumbs: HashMap::new(),
             thumbs_order: VecDeque::new(),
             pending_thumb_decodes: HashSet::new(),
@@ -357,8 +378,14 @@ impl AteljeApp {
             darkroom_edited: None,
             darkroom_generation: 0,
             mask_silhouette: None,
+            mask_tool_active: false,
             mask_brush_mode: MaskBrushMode::ClickSegment,
             show_mask_overlay: true,
+            color_pick_cursor: None,
+            darkroom_zoom: 1.0,
+            darkroom_pan: (0.0, 0.0),
+            dragging_pan: false,
+            pan_last_pos: (0.0, 0.0),
             erase_menu_open: false,
             erase_busy: false,
             split_compare: false,
@@ -393,6 +420,7 @@ impl AteljeApp {
         .detach();
 
         app.refresh_adb_devices();
+        app.refresh_pictures_subfolders();
         if app.pending_gphotos_auto.is_some() {
             app.loading_library = true;
             app.loading_status = "Connecting to Google Photos…".into();
@@ -431,6 +459,36 @@ impl AteljeApp {
             let devs = detect_adb_devices();
             let _ = tx.send(BgEvent::AdbDevicesReady(devs));
         });
+    }
+
+    pub fn refresh_pictures_subfolders(&self) {
+        let Some(pic_dir) = default_pictures_dir() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let folders = scan_subfolders(&pic_dir);
+            let covers = decode_subfolder_covers(&folders);
+            let _ = tx.send(BgEvent::PicturesSubfoldersReady { folders, covers });
+        });
+    }
+
+    pub fn open_pictures_root(&mut self, cx: &mut Context<Self>) {
+        if let Some(dir) = default_pictures_dir() {
+            self.load_folder(dir, SourceKind::LocalFolder, cx);
+        }
+    }
+
+    pub fn navigate_up_folder(&mut self, cx: &mut Context<Self>) {
+        if self.source_kind != SourceKind::LocalFolder {
+            return;
+        }
+        if let Some(cur) = &self.current_folder
+            && let Some(parent) = cur.parent()
+            && parent.is_dir()
+        {
+            self.load_folder(parent.to_path_buf(), SourceKind::LocalFolder, cx);
+        }
     }
 
     pub fn connect_google_photos(&mut self, cx: &mut Context<Self>) {
@@ -657,6 +715,8 @@ impl AteljeApp {
                     source_kind,
                     photos,
                     stacks,
+                    subfolders,
+                    subfolder_covers,
                     seed_rgb,
                     thumbs,
                     bench,
@@ -666,6 +726,11 @@ impl AteljeApp {
                     self.album_name = display_name;
                     self.photos = photos;
                     self.stacks = stacks;
+                    self.subfolders = subfolders;
+                    self.subfolder_covers.clear();
+                    for (p, img) in subfolder_covers {
+                        self.subfolder_covers.insert(p, img);
+                    }
                     self.thumbs.clear();
                     self.thumbs_order.clear();
                     self.pending_thumb_decodes.clear();
@@ -714,6 +779,13 @@ impl AteljeApp {
                             );
                         })
                         .detach();
+                    }
+                }
+                BgEvent::PicturesSubfoldersReady { folders, covers } => {
+                    self.pictures_subfolders = folders;
+                    self.pictures_covers.clear();
+                    for (p, img) in covers {
+                        self.pictures_covers.insert(p, img);
                     }
                 }
                 BgEvent::GPhotosConnected {
@@ -980,6 +1052,11 @@ impl AteljeApp {
         self.view = ViewMode::Darkroom;
         self.split_compare = false;
         self.erase_menu_open = false;
+        self.darkroom_zoom = 1.0;
+        self.darkroom_pan = (0.0, 0.0);
+        self.dragging_pan = false;
+        self.mask_tool_active = false;
+        self.color_pick_cursor = None;
         self.darkroom_original = self.thumbs.get(&photo_idx).cloned();
         self.darkroom_edited = self.thumbs.get(&photo_idx).cloned();
         self.rebuild_mask_silhouette();
@@ -1312,14 +1389,19 @@ impl AteljeApp {
             FaderKind::Denoise => recipe.tone.denoise = (t * 100.0).round(),
             FaderKind::Detail => recipe.tone.detail = (t * 100.0).round(),
             FaderKind::Vibrance => recipe.tone.vibrance = ((t * 200.0) - 100.0).round(),
-            FaderKind::ColorTolerance => recipe.color_pick.tolerance_deg = (6.0 + t * 64.0).round(),
+            FaderKind::ColorRadius => recipe.color_pick.sample_radius = (4.0 + t * 36.0).round() as u32,
+            FaderKind::ColorTolerance => recipe.color_pick.tolerance = ((0.03 + t * 0.19) * 1000.0).round() / 1000.0,
             FaderKind::DoubleOpacity => recipe.double_exp.opacity = (t * 100.0).round() / 100.0,
             FaderKind::Rotation => recipe.crop_doc.rotation_deg = (((t * 30.0) - 15.0) * 10.0).round() / 10.0,
         }
         if let Some(folder) = &self.current_folder {
             let _ = save_album_state(folder, &self.photos);
         }
-        self.schedule_darkroom_render(cx);
+        if kind == FaderKind::ColorRadius {
+            cx.notify();
+        } else {
+            self.schedule_darkroom_render(cx);
+        }
     }
 
     pub fn reset_fader(&mut self, kind: FaderKind, cx: &mut Context<Self>) {
@@ -1335,11 +1417,53 @@ impl AteljeApp {
             FaderKind::Denoise => recipe.tone.denoise = 0.0,
             FaderKind::Detail => recipe.tone.detail = 0.0,
             FaderKind::Vibrance => recipe.tone.vibrance = 0.0,
-            FaderKind::ColorTolerance => recipe.color_pick.tolerance_deg = 28.0,
+            FaderKind::ColorRadius => recipe.color_pick.sample_radius = 14,
+            FaderKind::ColorTolerance => recipe.color_pick.tolerance = 0.09,
             FaderKind::DoubleOpacity => recipe.double_exp.opacity = 0.55,
             FaderKind::Rotation => recipe.crop_doc.rotation_deg = 0.0,
         }
         self.schedule_darkroom_render(cx);
+    }
+
+    pub fn rotate_darkroom_90(&mut self, delta: i8, cx: &mut Context<Self>) {
+        let Some(idx) = self.darkroom_photo_idx else {
+            return;
+        };
+        self.push_recipe_undo(idx);
+        let cur = self.photos[idx].recipe.crop_doc.quarter_turns as i8;
+        self.photos[idx].recipe.crop_doc.quarter_turns = (cur + delta).rem_euclid(4) as u8;
+        self.darkroom_pan = (0.0, 0.0);
+        if let Some(folder) = &self.current_folder {
+            let _ = save_album_state(folder, &self.photos);
+        }
+        self.schedule_darkroom_render(cx);
+    }
+
+    pub fn adjust_darkroom_zoom(&mut self, factor: f32, cx: &mut Context<Self>) {
+        let next = (self.darkroom_zoom * factor).clamp(1.0, 6.0);
+        self.darkroom_zoom = if next < 1.03 { 1.0 } else { (next * 20.0).round() / 20.0 };
+        if self.darkroom_zoom <= 1.01 {
+            self.darkroom_pan = (0.0, 0.0);
+        }
+        cx.notify();
+    }
+
+    pub fn reset_darkroom_view(&mut self, cx: &mut Context<Self>) {
+        self.darkroom_zoom = 1.0;
+        self.darkroom_pan = (0.0, 0.0);
+        cx.notify();
+    }
+
+    pub fn pan_darkroom_by(&mut self, dx: f32, dy: f32, max_x: f32, max_y: f32, cx: &mut Context<Self>) {
+        if self.darkroom_zoom <= 1.01 {
+            self.darkroom_pan = (0.0, 0.0);
+            return;
+        }
+        self.darkroom_pan = (
+            (self.darkroom_pan.0 + dx).clamp(-max_x.max(0.0), max_x.max(0.0)),
+            (self.darkroom_pan.1 + dy).clamp(-max_y.max(0.0), max_y.max(0.0)),
+        );
+        cx.notify();
     }
 
     pub fn apply_issue_fix(&mut self, issue_idx: usize, cx: &mut Context<Self>) {
@@ -1367,6 +1491,9 @@ impl AteljeApp {
     }
 
     pub fn handle_stage_click(&mut self, u: f32, v: f32, cx: &mut Context<Self>) {
+        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+            return;
+        }
         let Some(photo_idx) = self.darkroom_photo_idx else {
             return;
         };
@@ -1374,43 +1501,68 @@ impl AteljeApp {
             return;
         };
 
-        if self.darkroom_tab == DarkroomTab::ColorPick {
-            self.push_recipe_undo(photo_idx);
-            let px = ((u.clamp(0.0, 1.0)) * (src.width() - 1) as f32).round() as u32;
-            let py = ((v.clamp(0.0, 1.0)) * (src.height() - 1) as f32).round() as u32;
-            let p = src.get_pixel(px, py);
-            let (hue, _, _) = rgb_to_hsl(p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0);
-            let cp = &mut self.photos[photo_idx].recipe.color_pick;
-            cp.enabled = true;
-            cp.picked_hues.push(hue.round());
-            self.schedule_darkroom_render(cx);
-            return;
-        }
+        let turns = self.photos[photo_idx].recipe.crop_doc.quarter_turns % 4;
+        let oriented = || match turns {
+            1 => image::imageops::rotate90(&*src),
+            2 => image::imageops::rotate180(&*src),
+            3 => image::imageops::rotate270(&*src),
+            _ => (*src).clone(),
+        };
 
-        self.push_recipe_undo(photo_idx);
-        match self.mask_brush_mode {
-            MaskBrushMode::ClickSegment => {
-                let mask = segment_at_point(&src, u, v);
-                self.photos[photo_idx].recipe.active_mask = Some(mask);
-                self.show_mask_overlay = true;
+        match self.darkroom_tab {
+            DarkroomTab::ColorPick => {
+                self.push_recipe_undo(photo_idx);
+                let radius = self.photos[photo_idx].recipe.color_pick.sample_radius;
+                let sample_src = oriented();
+                let picked = sample_average_color(&sample_src, u, v, radius);
+                let cp = &mut self.photos[photo_idx].recipe.color_pick;
+                let already = cp.picked_colors.iter().any(|c| {
+                    let dr = c.r as i32 - picked.r as i32;
+                    let dg = c.g as i32 - picked.g as i32;
+                    let db = c.b as i32 - picked.b as i32;
+                    dr * dr + dg * dg + db * db < 140
+                });
+                if !already {
+                    cp.picked_colors.push(picked);
+                }
+                self.color_pick_cursor = Some((u, v));
+                if let Some(folder) = &self.current_folder {
+                    let _ = save_album_state(folder, &self.photos);
+                }
+                self.schedule_darkroom_render(cx);
             }
-            MaskBrushMode::PaintAdd | MaskBrushMode::PaintSubtract => {
-                let add = self.mask_brush_mode == MaskBrushMode::PaintAdd;
-                let mask = self.photos[photo_idx]
-                    .recipe
-                    .active_mask
-                    .get_or_insert_with(|| MaskData {
-                        width: 192,
-                        height: 192,
-                        alpha: vec![0; 192 * 192],
-                        inverted: false,
-                    });
-                mask.paint_circle(u, v, 0.06, add);
-                self.show_mask_overlay = true;
+            DarkroomTab::Tone => {
+                if !self.mask_tool_active && self.photos[photo_idx].recipe.active_mask.is_none() {
+                    return;
+                }
+                self.push_recipe_undo(photo_idx);
+                let seg_src = oriented();
+                match self.mask_brush_mode {
+                    MaskBrushMode::ClickSegment => {
+                        let mask = segment_at_point(&seg_src, u, v);
+                        self.photos[photo_idx].recipe.active_mask = Some(mask);
+                        self.show_mask_overlay = true;
+                    }
+                    MaskBrushMode::PaintAdd | MaskBrushMode::PaintSubtract => {
+                        let add = self.mask_brush_mode == MaskBrushMode::PaintAdd;
+                        let mask = self.photos[photo_idx]
+                            .recipe
+                            .active_mask
+                            .get_or_insert_with(|| MaskData {
+                                width: 256,
+                                height: 256,
+                                alpha: vec![0; 256 * 256],
+                                inverted: false,
+                            });
+                        mask.paint_circle(u, v, 0.045, add);
+                        self.show_mask_overlay = true;
+                    }
+                }
+                self.rebuild_mask_silhouette();
+                self.schedule_darkroom_render(cx);
             }
+            DarkroomTab::DoubleExposure | DarkroomTab::CropDoc => {}
         }
-        self.rebuild_mask_silhouette();
-        self.schedule_darkroom_render(cx);
     }
 
     pub fn invert_active_mask(&mut self, cx: &mut Context<Self>) {
@@ -1431,6 +1583,7 @@ impl AteljeApp {
         self.push_recipe_undo(photo_idx);
         self.photos[photo_idx].recipe.active_mask = None;
         self.mask_silhouette = None;
+        self.mask_tool_active = false;
         self.mask_brush_mode = MaskBrushMode::ClickSegment;
         self.schedule_darkroom_render(cx);
     }
@@ -1639,6 +1792,19 @@ impl AteljeApp {
                     cx.notify();
                 } else if key == "z" && ctrl {
                     self.undo(cx);
+                } else if key == "=" || key == "+" {
+                    self.adjust_darkroom_zoom(1.25, cx);
+                } else if key == "-" {
+                    self.adjust_darkroom_zoom(0.8, cx);
+                } else if key == "0" {
+                    self.reset_darkroom_view(cx);
+                } else if key == "[" {
+                    self.rotate_darkroom_90(-1, cx);
+                } else if key == "]" {
+                    self.rotate_darkroom_90(1, cx);
+                } else if key == "m" && self.darkroom_tab == DarkroomTab::Tone {
+                    self.mask_tool_active = !self.mask_tool_active;
+                    cx.notify();
                 }
             }
         }
@@ -1744,6 +1910,19 @@ fn analyze_and_stack(mut photos: Vec<PhotoItem>, similarity_threshold: f32) -> A
     }
 }
 
+fn decode_subfolder_covers(folders: &[SubfolderEntry]) -> Vec<(PathBuf, Arc<RenderImage>)> {
+    use rayon::prelude::*;
+    folders
+        .par_iter()
+        .filter_map(|f| {
+            let cover = f.cover_path.as_ref()?;
+            let img = image::open(cover).ok()?;
+            let thumb = img.thumbnail(320, 220).to_rgba8();
+            Some((f.path.clone(), rgba_image_to_render_image(thumb)))
+        })
+        .collect()
+}
+
 fn spawn_folder_load(
     folder: PathBuf,
     source_kind: SourceKind,
@@ -1751,6 +1930,12 @@ fn spawn_folder_load(
     tx: Sender<BgEvent>,
 ) {
     let t_total = Instant::now();
+    let subfolders = if source_kind == SourceKind::LocalFolder {
+        scan_subfolders(&folder)
+    } else {
+        Vec::new()
+    };
+    let subfolder_covers = decode_subfolder_covers(&subfolders);
     let Ok(photos) = scan_folder(&folder) else {
         let _ = tx.send(BgEvent::Toast("Could not scan folder".into()));
         return;
@@ -1813,6 +1998,8 @@ fn spawn_folder_load(
         source_kind,
         photos,
         stacks,
+        subfolders,
+        subfolder_covers,
         seed_rgb,
         thumbs,
         bench: Some(Box::new(bench)),
@@ -1928,6 +2115,8 @@ fn spawn_gphotos_load(
                 source_kind: SourceKind::GooglePhotos,
                 photos,
                 stacks,
+                subfolders: Vec::new(),
+                subfolder_covers: Vec::new(),
                 seed_rgb,
                 thumbs,
                 bench: Some(Box::new(bench)),
@@ -2124,6 +2313,8 @@ fn spawn_gphotos_load(
         source_kind: SourceKind::GooglePhotos,
         photos,
         stacks,
+        subfolders: Vec::new(),
+        subfolder_covers: Vec::new(),
         seed_rgb,
         thumbs: cover_thumbs,
         bench: Some(Box::new(bench)),

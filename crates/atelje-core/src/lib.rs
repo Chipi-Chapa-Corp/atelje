@@ -17,14 +17,14 @@ pub use gphotos::{
 pub use hct::{M3Scheme, extract_seed_rgb, hsl_to_u32, rgb_to_hsl};
 pub use inspector::{IssueKind, PhotoIssue, inspect_thumbnail};
 pub use library::{
-    AdbDevice, AlbumSidecar, AlbumSource, PhotoDecision, PhotoItem, SourceKind,
+    AdbDevice, AlbumSidecar, AlbumSource, PhotoDecision, PhotoItem, SourceKind, SubfolderEntry,
     apply_cull_to_trash, detect_adb_devices, is_supported_image, save_album_state, scan_folder,
-    sync_adb_album,
+    scan_subfolders, sync_adb_album,
 };
 pub use pipeline::{
     BlendMode, ColorPickParams, CropDocParams, DocScanMode, DoubleExposureParams, EditRecipe,
-    MaskData, ToneParams, erase_masked_object, extract_loupe_crop, loupe_crop_rect, render_edited,
-    rgba_to_bgra, segment_at_point,
+    MaskData, PickedColor, ToneParams, erase_masked_object, extract_loupe_crop, loupe_crop_rect,
+    render_edited, rgba_to_bgra, sample_average_color, segment_at_point,
 };
 pub use stacks::{
     DESCRIPTOR_DIM, PhotoAnalysis, PhotoStack, analyze_thumbnail, build_stacks, cosine_sim,

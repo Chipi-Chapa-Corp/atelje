@@ -12,7 +12,9 @@
     "--share=ipc",
     "--share=network",
     "--device=dri",
-    "--filesystem=host"
+    "--filesystem=host",
+    "--filesystem=~/.var/app/app.zen_browser.zen/.zen:ro",
+    "--filesystem=~/.var/app/org.mozilla.firefox/.mozilla/firefox:ro"
   ],
   "build-options": {
     "append-path": "/usr/lib/sdk/rust-stable/bin",

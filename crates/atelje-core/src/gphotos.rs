@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,21 +11,24 @@ use reqwest::blocking::Client;
 use reqwest::cookie::Jar;
 use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, HeaderMap, HeaderValue, ORIGIN, REFERER, USER_AGENT};
 use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::inspector::PhotoIssue;
 use crate::library::{AlbumSidecar, PhotoItem};
 
 const BROWSER_UA: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GPhotosAlbum {
     pub media_key: String,
     pub title: String,
     pub item_count: usize,
     pub is_shared: bool,
+    pub cover_url: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GPhotosMediaItem {
     pub media_key: String,
     pub url_base: String,
@@ -33,6 +36,40 @@ pub struct GPhotosMediaItem {
     pub height: u32,
     pub timestamp_ms: u64,
     pub is_video: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedPhotoMeta {
+    pub descriptor: Vec<f32>,
+    pub sharpness: f32,
+    pub quality_score: f32,
+    pub focus_point: (f32, f32),
+    pub issues: Vec<PhotoIssue>,
+    pub seed_rgb: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AlbumDiskCache {
+    pub album_title: String,
+    pub items: Vec<GPhotosMediaItem>,
+    pub analysis: HashMap<String, CachedPhotoMeta>,
+}
+
+pub fn load_album_cache(album_dir: &Path) -> Option<AlbumDiskCache> {
+    let path = album_dir.join("manifest.json");
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn save_album_cache(album_dir: &Path, cache: &AlbumDiskCache) {
+    let _ = fs::create_dir_all(album_dir);
+    let path = album_dir.join("manifest.json");
+    let tmp = album_dir.join("manifest.json.tmp");
+    if let Ok(json) = serde_json::to_string(cache)
+        && fs::write(&tmp, json).is_ok()
+    {
+        let _ = fs::rename(&tmp, &path);
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -71,7 +108,9 @@ impl GPhotosClient {
         &self.wiz.account
     }
 
-    pub fn connect_from_browser() -> Result<(Self, Vec<GPhotosAlbum>, u128)> {
+    pub fn connect_from_browser(
+        preferred_slot: Option<usize>,
+    ) -> Result<(Self, Vec<GPhotosAlbum>, usize, u128)> {
         let t0 = Instant::now();
         let db = discover_browser_cookie_db()
             .ok_or_else(|| anyhow!("No Firefox or Zen Browser cookie database found"))?;
@@ -83,15 +122,34 @@ impl GPhotosClient {
             .pool_max_idle_per_host(40)
             .build()?;
 
+        if let Some(slot) = preferred_slot
+            && let Ok(wiz) = fetch_wiz_session(&http, Some(slot))
+        {
+            let client = Self {
+                http: http.clone(),
+                wiz,
+            };
+            if let Ok(mut albums) = client.list_albums()
+                && !albums.is_empty()
+            {
+                albums.sort_by(|a, b| {
+                    b.item_count
+                        .cmp(&a.item_count)
+                        .then_with(|| a.title.cmp(&b.title))
+                });
+                return Ok((client, albums, slot, t0.elapsed().as_millis()));
+            }
+        }
+
         let errors = std::sync::Mutex::new(Vec::<String>::new());
-        let results: Vec<(Self, Vec<GPhotosAlbum>)> = [Some(0), Some(1), Some(2), Some(3)]
+        let results: Vec<(usize, Self, Vec<GPhotosAlbum>)> = [0usize, 1, 2, 3]
             .par_iter()
             .filter_map(|&slot| {
-                let wiz = match fetch_wiz_session(&http, slot) {
+                let wiz = match fetch_wiz_session(&http, Some(slot)) {
                     Ok(w) => w,
                     Err(e) => {
                         if let Ok(mut errs) = errors.lock() {
-                            errs.push(format!("slot {slot:?}: {e}"));
+                            errs.push(format!("slot {slot}: {e}"));
                         }
                         return None;
                     }
@@ -104,7 +162,7 @@ impl GPhotosClient {
                     Ok(a) => a,
                     Err(e) => {
                         if let Ok(mut errs) = errors.lock() {
-                            errs.push(format!("slot {slot:?} albums: {e}"));
+                            errs.push(format!("slot {slot} albums: {e}"));
                         }
                         return None;
                     }
@@ -114,23 +172,23 @@ impl GPhotosClient {
                         .cmp(&a.item_count)
                         .then_with(|| a.title.cmp(&b.title))
                 });
-                Some((client, albums))
+                Some((slot, client, albums))
             })
             .collect();
 
-        let best = results.into_iter().max_by_key(|(_, albums)| {
+        let best = results.into_iter().max_by_key(|(_, _, albums)| {
             let total: usize = albums.iter().map(|a| a.item_count).sum();
             (albums.len(), total)
         });
 
-        let (client, albums) = best.ok_or_else(|| {
+        let (slot, client, albums) = best.ok_or_else(|| {
             let detail = errors
                 .into_inner()
                 .map(|v| v.join("; "))
                 .unwrap_or_default();
             anyhow!("Could not authenticate with Google Photos ({detail})")
         })?;
-        Ok((client, albums, t0.elapsed().as_millis()))
+        Ok((client, albums, slot, t0.elapsed().as_millis()))
     }
 
     pub fn rpc(&self, rpcid: &str, request_data: &Value) -> Result<Value> {
@@ -229,6 +287,13 @@ impl GPhotosClient {
                     if media_key.is_empty() {
                         continue;
                     }
+                    let cover_url = arr
+                        .get(1)
+                        .and_then(Value::as_array)
+                        .and_then(|c| c.first())
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
                     let meta = arr
                         .last()
                         .and_then(Value::as_object)
@@ -252,6 +317,7 @@ impl GPhotosClient {
                         title,
                         item_count,
                         is_shared,
+                        cover_url,
                     });
                 }
             }
@@ -341,6 +407,130 @@ impl GPhotosClient {
         fs::write(&tmp, &bytes)?;
         fs::rename(&tmp, dest)?;
         Ok(bytes.len() as u64)
+    }
+
+    pub fn download_album_covers(
+        &self,
+        albums: &[GPhotosAlbum],
+        cache_root: &Path,
+    ) -> Vec<(String, PathBuf)> {
+        let covers_dir = cache_root.join("gphotos").join("covers");
+        let _ = fs::create_dir_all(&covers_dir);
+        let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(16).build() else {
+            return Vec::new();
+        };
+        pool.install(|| {
+            albums
+                .par_iter()
+                .filter_map(|alb| {
+                    let url_base = alb.cover_url.as_deref()?;
+                    let dest = covers_dir.join(format!("{}.jpg", alb.media_key));
+                    if !dest.exists() {
+                        let full_url = format!("{url_base}=w320-h200-c");
+                        let resp = self
+                            .http
+                            .get(&full_url)
+                            .header(USER_AGENT, BROWSER_UA)
+                            .send()
+                            .ok()?
+                            .error_for_status()
+                            .ok()?;
+                        let bytes = resp.bytes().ok()?;
+                        let tmp = dest.with_extension("tmp");
+                        fs::write(&tmp, &bytes).ok()?;
+                        fs::rename(&tmp, &dest).ok()?;
+                    }
+                    Some((alb.media_key.clone(), dest))
+                })
+                .collect()
+        })
+    }
+
+    pub fn build_photos_from_items(album_dir: &Path, items: &[GPhotosMediaItem]) -> Vec<PhotoItem> {
+        let thumbs_dir = album_dir.join("thumbs");
+        let sidecar = AlbumSidecar::load(album_dir);
+        let mut photos: Vec<PhotoItem> = items
+            .iter()
+            .filter(|m| !m.is_video)
+            .map(|meta| {
+                let path = thumbs_dir.join(format!("{}.jpg", meta.media_key));
+                let aspect = (meta.width as f32 / meta.height.max(1) as f32).clamp(0.45, 2.4);
+                let file_name = format!("{}.jpg", meta.media_key);
+                let rel_key = format!("thumbs/{file_name}");
+                let saved = sidecar.photos.get(&rel_key);
+                PhotoItem {
+                    id: 0,
+                    path,
+                    remote_url: Some(meta.url_base.clone()),
+                    file_name,
+                    width: meta.width,
+                    height: meta.height,
+                    aspect,
+                    modified_secs: meta.timestamp_ms / 1000,
+                    file_size: 0,
+                    decision: saved.map(|s| s.decision).unwrap_or_default(),
+                    quality_score: 0.5,
+                    sharpness: 0.0,
+                    focus_point: (0.5, 0.35),
+                    issues: Vec::new(),
+                    recipe: saved.map(|s| s.recipe.clone()).unwrap_or_default(),
+                    stack_id: 0,
+                }
+            })
+            .collect();
+        photos.sort_by(|a, b| {
+            a.modified_secs
+                .cmp(&b.modified_secs)
+                .then_with(|| a.file_name.cmp(&b.file_name))
+        });
+        for (i, p) in photos.iter_mut().enumerate() {
+            p.id = i;
+            p.stack_id = i;
+        }
+        photos
+    }
+
+    pub fn download_photo_batch(
+        &self,
+        photos: &[PhotoItem],
+        indices: &[usize],
+        thumb_edge: u32,
+    ) -> (Vec<usize>, u64, usize, usize) {
+        let bytes = AtomicU64::new(0);
+        let cached = AtomicUsize::new(0);
+        let failed = AtomicUsize::new(0);
+        let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(32).build() else {
+            return (Vec::new(), 0, 0, indices.len());
+        };
+        let ready: Vec<usize> = pool.install(|| {
+            indices
+                .par_iter()
+                .filter_map(|&idx| {
+                    let photo = photos.get(idx)?;
+                    if photo.path.exists() {
+                        cached.fetch_add(1, Ordering::Relaxed);
+                        return Some(idx);
+                    }
+                    let url_base = photo.remote_url.as_deref()?;
+                    match self.download_image(url_base, thumb_edge, &photo.path) {
+                        Ok(n) => {
+                            bytes.fetch_add(n, Ordering::Relaxed);
+                            Some(idx)
+                        }
+                        Err(_) => {
+                            failed.fetch_add(1, Ordering::Relaxed);
+                            None
+                        }
+                    }
+                })
+                .collect()
+        });
+        (
+            ready,
+            bytes.load(Ordering::Relaxed),
+            cached.load(Ordering::Relaxed),
+            failed.load(Ordering::Relaxed),
+        )
     }
 
     pub fn ensure_full_res(&self, album_dir: &Path, photo: &PhotoItem, max_edge: u32) -> PathBuf {
@@ -626,10 +816,11 @@ mod tests {
     #[test]
     #[ignore]
     fn live_connect_smoke() {
-        let (client, albums, ms) = GPhotosClient::connect_from_browser().expect("connect");
+        let (client, albums, slot, ms) = GPhotosClient::connect_from_browser(None).expect("connect");
         println!(
-            "connected account={} albums={} ms={} top={:?}",
+            "connected account={} slot={} albums={} ms={} top={:?}",
             client.account(),
+            slot,
             albums.len(),
             ms,
             albums.first()

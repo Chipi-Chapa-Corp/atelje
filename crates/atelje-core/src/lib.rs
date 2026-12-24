@@ -10,7 +10,10 @@ pub use config::{
     AiToolchain, Config, GpuInfo, HotkeyMap, HotkeyPreset, ThemeMode, VramProfile,
     WindowControlsMode,
 };
-pub use gphotos::{GPhotosAlbum, GPhotosBenchStats, GPhotosClient, GPhotosMediaItem};
+pub use gphotos::{
+    AlbumDiskCache, CachedPhotoMeta, GPhotosAlbum, GPhotosBenchStats, GPhotosClient,
+    GPhotosMediaItem, load_album_cache, save_album_cache,
+};
 pub use hct::{M3Scheme, extract_seed_rgb, hsl_to_u32, rgb_to_hsl};
 pub use inspector::{IssueKind, PhotoIssue, inspect_thumbnail};
 pub use library::{
@@ -20,8 +23,8 @@ pub use library::{
 };
 pub use pipeline::{
     BlendMode, ColorPickParams, CropDocParams, DocScanMode, DoubleExposureParams, EditRecipe,
-    MaskData, ToneParams, erase_masked_object, extract_loupe_crop, render_edited, rgba_to_bgra,
-    segment_at_point,
+    MaskData, ToneParams, erase_masked_object, extract_loupe_crop, loupe_crop_rect, render_edited,
+    rgba_to_bgra, segment_at_point,
 };
 pub use stacks::{
     DESCRIPTOR_DIM, PhotoAnalysis, PhotoStack, analyze_thumbnail, build_stacks, cosine_sim,

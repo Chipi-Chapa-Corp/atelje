@@ -1,6 +1,6 @@
 use atelje_core::{
     DocScanMode, HotkeyPreset, PhotoDecision, SourceKind, ThemeMode, VramProfile,
-    WindowControlsMode,
+    WindowControlsMode, loupe_crop_rect,
 };
 use gpui::prelude::*;
 use gpui::{
@@ -16,6 +16,7 @@ impl Render for AteljeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let viewport_w = f32::from(window.viewport_size().width).max(960.0);
+        let viewport_h = f32::from(window.viewport_size().height).max(600.0);
 
         div()
             .id("atelje-root")
@@ -47,8 +48,12 @@ impl Render for AteljeApp {
                     .min_h_0()
                     .w_full()
                     .child(match self.view {
-                        ViewMode::Gallery => self.render_gallery(t, viewport_w, cx).into_any_element(),
-                        ViewMode::Cull => self.render_cull(t, cx).into_any_element(),
+                        ViewMode::Gallery => self
+                            .render_gallery(t, viewport_w, viewport_h, cx)
+                            .into_any_element(),
+                        ViewMode::Cull => self
+                            .render_cull(t, viewport_w, viewport_h, cx)
+                            .into_any_element(),
                         ViewMode::Darkroom => self.render_darkroom(t, cx).into_any_element(),
                     }),
             )
@@ -328,7 +333,9 @@ impl AteljeApp {
                     div()
                         .id("start-cull-btn")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            let idx = this.hovered_stack.unwrap_or(0);
+                            let idx = this
+                                .hovered_stack
+                                .unwrap_or_else(|| this.first_burst_stack_idx());
                             this.open_cull_at_stack(idx, cx);
                         }))
                         .cursor_pointer()
@@ -561,8 +568,14 @@ impl AteljeApp {
         el.child(label)
     }
 
-    // === SCREEN 1: DENSE JUSTIFIED STACKED GALLERY ===
-    fn render_gallery(&self, t: Theme, viewport_w: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    // === SCREEN 1: VIRTUALIZED JUSTIFIED STACKED GALLERY WITH SKELETON STREAMING ===
+    fn render_gallery(
+        &mut self,
+        t: Theme,
+        viewport_w: f32,
+        viewport_h: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         if self.loading_library {
             return div()
                 .size_full()
@@ -625,12 +638,18 @@ impl AteljeApp {
         }
 
         // Compute natural-aspect justified rows dynamically for current window width
+        struct GalleryRow {
+            y: f32,
+            height: f32,
+            tiles: Vec<(usize, f32)>,
+        }
         let usable_w = (viewport_w - 20.0).max(600.0);
         let target_row_h = 225.0f32;
         let gap = 7.0f32;
-        let mut rows: Vec<(f32, Vec<(usize, f32)>)> = Vec::new();
+        let mut rows: Vec<GalleryRow> = Vec::new();
         let mut cur_row: Vec<(usize, f32)> = Vec::new();
         let mut aspect_sum = 0.0f32;
+        let mut cur_y = 0.0f32;
 
         for &s_idx in &visible_stacks {
             let stack = &self.stacks[s_idx];
@@ -641,231 +660,354 @@ impl AteljeApp {
             let total_gaps = gap * (cur_row.len().saturating_sub(1) as f32);
             let row_h = (usable_w - total_gaps) / aspect_sum.max(0.5);
             if row_h <= target_row_h && cur_row.len() >= 3 {
-                rows.push((row_h.clamp(155.0, 265.0), std::mem::take(&mut cur_row)));
+                let h = row_h.clamp(155.0, 265.0);
+                rows.push(GalleryRow {
+                    y: cur_y,
+                    height: h,
+                    tiles: std::mem::take(&mut cur_row),
+                });
+                cur_y += h + gap;
                 aspect_sum = 0.0;
             }
         }
         if !cur_row.is_empty() {
             let total_gaps = gap * (cur_row.len().saturating_sub(1) as f32);
             let h = ((usable_w - total_gaps) / aspect_sum.max(1.0)).clamp(170.0, 235.0);
-            rows.push((h, cur_row));
+            rows.push(GalleryRow {
+                y: cur_y,
+                height: h,
+                tiles: cur_row,
+            });
+            cur_y += h + gap;
         }
 
+        // Viewport virtualization: only mount visible rows + overscan buffer
+        let scroll_y = (-f32::from(self.gallery_scroll.offset().y)).max(0.0);
+        let overscan = 480.0f32;
+        let vis_top = (scroll_y - overscan).max(0.0);
+        let vis_bot = scroll_y + viewport_h + overscan;
+
+        let mut top_spacer_h = 0.0f32;
+        let mut bot_spacer_h = 0.0f32;
+        let mut mounted_rows = Vec::new();
+        let mut visible_photo_ids = Vec::new();
+
+        for (r_idx, row) in rows.into_iter().enumerate() {
+            if row.y + row.height < vis_top {
+                top_spacer_h += row.height + gap;
+            } else if row.y > vis_bot {
+                bot_spacer_h += row.height + gap;
+            } else {
+                for &(s_idx, _) in &row.tiles {
+                    visible_photo_ids.push(self.stacks[s_idx].best_idx);
+                }
+                mounted_rows.push((r_idx, row.height, row.tiles));
+            }
+        }
+        let _ = cur_y;
+        self.ensure_visible_thumbs_loaded(&visible_photo_ids);
+
+        let streaming = self.stream_total > 0 && self.stream_loaded < self.stream_total;
+        let stream_frac = if self.stream_total > 0 {
+            (self.stream_loaded as f32 / self.stream_total as f32).clamp(0.02, 1.0)
+        } else {
+            0.0
+        };
+
         div()
-            .id("gallery-scroll")
             .size_full()
-            .overflow_y_scroll()
-            .px(px(8.))
-            .pb(px(12.))
             .flex()
             .flex_col()
-            .gap(px(gap))
-            .children(rows.into_iter().enumerate().map(|(r_idx, (row_h, tiles))| {
+            .when(streaming, |el| {
+                el.child(
+                    div()
+                        .px(px(12.))
+                        .pb(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .h(px(4.))
+                                .rounded_full()
+                                .bg(t.surface_high())
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(stream_frac))
+                                        .rounded_full()
+                                        .bg(t.primary()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(t.on_surface_variant())
+                                .child(format!("{} / {}", self.stream_loaded, self.stream_total)),
+                        ),
+                )
+            })
+            .child(
                 div()
-                    .id(SharedString::from(format!("row-{r_idx}")))
-                    .flex()
-                    .gap(px(gap))
-                    .h(px(row_h))
+                    .id("gallery-scroll")
+                    .track_scroll(&self.gallery_scroll)
+                    .flex_1()
+                    .min_h_0()
                     .w_full()
-                    .children(tiles.into_iter().map(|(s_idx, aspect)| {
-                        let stack = &self.stacks[s_idx];
-                        let skim_pos = self.skim_frame.get(&s_idx).copied().unwrap_or(0);
-                        let shown_idx = stack
-                            .photo_indices
-                            .get(skim_pos)
-                            .copied()
-                            .unwrap_or(stack.best_idx);
-                        let photo = &self.photos[shown_idx];
-                        let is_hovered = self.hovered_stack == Some(s_idx);
-                        let has_issues = stack
-                            .photo_indices
-                            .iter()
-                            .any(|&i| !self.photos[i].issues.is_empty());
-                        let is_kept = stack
-                            .photo_indices
-                            .iter()
-                            .any(|&i| self.photos[i].decision == PhotoDecision::Kept);
-                        let all_dropped = stack
-                            .photo_indices
-                            .iter()
-                            .all(|&i| self.photos[i].decision == PhotoDecision::Dropped);
-                        let tile_w = row_h * aspect;
-                        let thumb = self
-                            .thumbs
-                            .get(&shown_idx)
-                            .or_else(|| self.thumbs.get(&stack.best_idx))
-                            .cloned();
-                        let stack_len = stack.len();
-
-                        let mut card = div()
-                            .id(SharedString::from(format!("tile-{s_idx}")))
-                            .relative()
-                            .w(px(tile_w))
+                    .overflow_y_scroll()
+                    .px(px(8.))
+                    .pb(px(12.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(gap))
+                    .when(top_spacer_h > 0.0, |el| {
+                        el.child(div().w_full().h(px(top_spacer_h.max(0.0))).flex_shrink_0())
+                    })
+                    .children(mounted_rows.into_iter().map(|(r_idx, row_h, tiles)| {
+                        div()
+                            .id(SharedString::from(format!("row-{r_idx}")))
+                            .flex()
+                            .flex_shrink_0()
+                            .gap(px(gap))
                             .h(px(row_h))
-                            .rounded(px(if is_hovered { 12. } else { 15. }))
-                            .overflow_hidden()
-                            .bg(t.surface_container())
-                            .cursor_pointer()
-                            .when(all_dropped, |el| el.opacity(0.35))
-                            .when(is_hovered, |el| el.border_2().border_color(t.primary()))
-                            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                                let changed_hover = this.hovered_stack != Some(s_idx);
-                                this.hovered_stack = Some(s_idx);
-                                if changed_hover && stack_len > 1 {
-                                    this.ensure_stack_thumbs_loaded(s_idx);
-                                }
-                                if stack_len > 1 {
-                                    // Smooth live skimming across stack frames by horizontal cursor offset
-                                    let x_px = f32::from(ev.position.x);
-                                    let frac = ((x_px / tile_w.max(1.0)).fract()).clamp(0.0, 0.999);
-                                    let idx = ((frac * stack_len as f32) as usize).min(stack_len - 1);
-                                    if this.skim_frame.get(&s_idx).copied() != Some(idx) {
-                                        this.skim_frame.insert(s_idx, idx);
-                                        cx.notify();
-                                        return;
-                                    }
-                                }
-                                if changed_hover {
-                                    cx.notify();
-                                }
-                            }))
-                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                                if ev.click_count() >= 2 || stack_len == 1 {
-                                    this.open_darkroom(shown_idx, cx);
-                                } else {
-                                    this.open_cull_at_stack(s_idx, cx);
-                                }
-                            }));
+                            .w_full()
+                            .children(tiles.into_iter().map(|(s_idx, aspect)| {
+                                let stack = &self.stacks[s_idx];
+                                let skim_pos = self.skim_frame.get(&s_idx).copied().unwrap_or(0);
+                                let shown_idx = stack
+                                    .photo_indices
+                                    .get(skim_pos)
+                                    .copied()
+                                    .unwrap_or(stack.best_idx);
+                                let is_hovered = self.hovered_stack == Some(s_idx);
+                                let has_issues = stack
+                                    .photo_indices
+                                    .iter()
+                                    .any(|&i| !self.photos[i].issues.is_empty());
+                                let is_kept = stack
+                                    .photo_indices
+                                    .iter()
+                                    .any(|&i| self.photos[i].decision == PhotoDecision::Kept);
+                                let all_dropped = stack
+                                    .photo_indices
+                                    .iter()
+                                    .all(|&i| self.photos[i].decision == PhotoDecision::Dropped);
+                                let tile_w = row_h * aspect;
+                                let thumb = self
+                                    .thumbs
+                                    .get(&shown_idx)
+                                    .or_else(|| self.thumbs.get(&stack.best_idx))
+                                    .cloned();
+                                let stack_len = stack.len();
 
-                        if let Some(render_img) = thumb {
-                            card = card.child(
-                                img(render_img)
-                                    .size_full()
+                                let mut card = div()
+                                    .id(SharedString::from(format!("tile-{s_idx}")))
+                                    .relative()
+                                    .w(px(tile_w))
+                                    .h(px(row_h))
                                     .rounded(px(if is_hovered { 12. } else { 15. }))
-                                    .object_fit(ObjectFit::Cover),
-                            );
-                        }
-
-                        // 12-petal M3E scalloped issue badge (top-left)
-                        if has_issues {
-                            card = card.child(
-                                div()
-                                    .absolute()
-                                    .top(px(7.))
-                                    .left(px(7.))
-                                    .w(px(22.))
-                                    .h(px(22.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(icon("icons/scallop.svg", px(22.), t.primary()))
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .child(icon("icons/sparkles.svg", px(11.), t.on_primary())),
-                                    ),
-                            );
-                        }
-
-                        // Stack count / live skim position pill (top-right)
-                        if stack_len > 1 {
-                            card = card.child(
-                                div()
-                                    .absolute()
-                                    .top(px(7.))
-                                    .right(px(7.))
-                                    .h(px(21.))
-                                    .px(px(8.))
-                                    .rounded_full()
-                                    .bg(if is_hovered {
-                                        t.primary()
+                                    .overflow_hidden()
+                                    .bg(if thumb.is_some() {
+                                        t.surface_container()
                                     } else {
-                                        t.overlay_dark()
+                                        t.surface_high()
                                     })
-                                    .text_color(if is_hovered {
-                                        t.on_primary()
-                                    } else {
-                                        t.on_surface()
-                                    })
-                                    .text_xs()
-                                    .font_weight(FontWeight::EXTRA_BOLD)
-                                    .flex()
-                                    .items_center()
-                                    .child(if is_hovered {
-                                        format!("{} / {stack_len}", skim_pos + 1)
-                                    } else {
-                                        format!("×{stack_len}")
-                                    }),
-                            );
-                        }
+                                    .cursor_pointer()
+                                    .when(all_dropped, |el| el.opacity(0.35))
+                                    .when(is_hovered, |el| el.border_2().border_color(t.primary()))
+                                    .on_mouse_move(cx.listener(
+                                        move |this, ev: &MouseMoveEvent, _, cx| {
+                                            let changed_hover = this.hovered_stack != Some(s_idx);
+                                            this.hovered_stack = Some(s_idx);
+                                            if changed_hover && stack_len > 1 {
+                                                this.ensure_stack_thumbs_loaded(s_idx);
+                                            }
+                                            if stack_len > 1 {
+                                                let x_px = f32::from(ev.position.x);
+                                                let frac = ((x_px / tile_w.max(1.0)).fract())
+                                                    .clamp(0.0, 0.999);
+                                                let idx = ((frac * stack_len as f32) as usize)
+                                                    .min(stack_len - 1);
+                                                if this.skim_frame.get(&s_idx).copied() != Some(idx)
+                                                {
+                                                    this.skim_frame.insert(s_idx, idx);
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                            }
+                                            if changed_hover {
+                                                cx.notify();
+                                            }
+                                        },
+                                    ))
+                                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                                        if ev.click_count() >= 2 || stack_len == 1 {
+                                            this.open_darkroom(shown_idx, cx);
+                                        } else {
+                                            this.open_cull_at_stack(s_idx, cx);
+                                        }
+                                    }));
 
-                        // Sage kept checkmark badge (bottom-right)
-                        if is_kept {
-                            card = card.child(
-                                div()
-                                    .absolute()
-                                    .bottom(px(7.))
-                                    .right(px(7.))
-                                    .w(px(22.))
-                                    .h(px(22.))
-                                    .rounded(px(8.))
-                                    .bg(t.tertiary())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(icon("icons/check.svg", px(13.), t.on_tertiary())),
-                            );
-                        }
-
-                        // Subtle frame dots while skimming a burst stack
-                        if is_hovered && stack_len > 1 {
-                            let dot_count = stack_len.min(9);
-                            let active_dot = (skim_pos * dot_count) / stack_len;
-                            card = card.child(
-                                div()
-                                    .absolute()
-                                    .bottom(px(8.))
-                                    .left_0()
-                                    .right_0()
-                                    .flex()
-                                    .justify_center()
-                                    .child(
+                                if let Some(render_img) = thumb {
+                                    card = card.child(
+                                        img(render_img)
+                                            .size_full()
+                                            .rounded(px(if is_hovered { 12. } else { 15. }))
+                                            .object_fit(ObjectFit::Cover),
+                                    );
+                                } else {
+                                    // Clean M3E tonal skeleton card while streaming
+                                    card = card.child(
                                         div()
-                                            .px(px(7.))
-                                            .py(px(4.))
-                                            .rounded_full()
-                                            .bg(t.overlay_dark())
+                                            .size_full()
                                             .flex()
                                             .items_center()
-                                            .gap(px(3.))
-                                            .children((0..dot_count).map(|d| {
-                                                let on = d == active_dot;
+                                            .justify_center()
+                                            .child(
                                                 div()
-                                                    .h(px(4.))
-                                                    .w(px(if on { 12. } else { 4. }))
+                                                    .w(px(34.))
+                                                    .h(px(34.))
                                                     .rounded_full()
-                                                    .bg(if on {
-                                                        t.primary()
-                                                    } else {
-                                                        theme::hex_alpha(0xEFE9DF, 0x55)
-                                                    })
-                                            })),
-                                    ),
-                            );
-                        }
+                                                    .bg(t.surface_highest()),
+                                            ),
+                                    );
+                                }
 
-                        let _ = photo;
-                        card
+                                if has_issues {
+                                    card = card.child(
+                                        div()
+                                            .absolute()
+                                            .top(px(7.))
+                                            .left(px(7.))
+                                            .w(px(22.))
+                                            .h(px(22.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icon("icons/scallop.svg", px(22.), t.primary()))
+                                            .child(
+                                                div().absolute().child(icon(
+                                                    "icons/sparkles.svg",
+                                                    px(11.),
+                                                    t.on_primary(),
+                                                )),
+                                            ),
+                                    );
+                                }
+
+                                if stack_len > 1 {
+                                    card = card.child(
+                                        div()
+                                            .absolute()
+                                            .top(px(7.))
+                                            .right(px(7.))
+                                            .h(px(21.))
+                                            .px(px(8.))
+                                            .rounded_full()
+                                            .bg(if is_hovered {
+                                                t.primary()
+                                            } else {
+                                                t.overlay_dark()
+                                            })
+                                            .text_color(if is_hovered {
+                                                t.on_primary()
+                                            } else {
+                                                t.on_surface()
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::EXTRA_BOLD)
+                                            .flex()
+                                            .items_center()
+                                            .child(if is_hovered {
+                                                format!("{} / {stack_len}", skim_pos + 1)
+                                            } else {
+                                                format!("×{stack_len}")
+                                            }),
+                                    );
+                                }
+
+                                if is_kept {
+                                    card = card.child(
+                                        div()
+                                            .absolute()
+                                            .bottom(px(7.))
+                                            .right(px(7.))
+                                            .w(px(22.))
+                                            .h(px(22.))
+                                            .rounded(px(8.))
+                                            .bg(t.tertiary())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icon(
+                                                "icons/check.svg",
+                                                px(13.),
+                                                t.on_tertiary(),
+                                            )),
+                                    );
+                                }
+
+                                if is_hovered && stack_len > 1 {
+                                    let dot_count = stack_len.min(9);
+                                    let active_dot = (skim_pos * dot_count) / stack_len;
+                                    card = card.child(
+                                        div()
+                                            .absolute()
+                                            .bottom(px(8.))
+                                            .left_0()
+                                            .right_0()
+                                            .flex()
+                                            .justify_center()
+                                            .child(
+                                                div()
+                                                    .px(px(7.))
+                                                    .py(px(4.))
+                                                    .rounded_full()
+                                                    .bg(t.overlay_dark())
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(3.))
+                                                    .children((0..dot_count).map(|d| {
+                                                        let on = d == active_dot;
+                                                        div()
+                                                            .h(px(4.))
+                                                            .w(px(if on { 12. } else { 4. }))
+                                                            .rounded_full()
+                                                            .bg(if on {
+                                                                t.primary()
+                                                            } else {
+                                                                theme::hex_alpha(0xEFE9DF, 0x55)
+                                                            })
+                                                    })),
+                                            ),
+                                    );
+                                }
+
+                                card
+                            }))
                     }))
-            }))
+                    .when(bot_spacer_h > 0.0, |el| {
+                        el.child(div().w_full().h(px(bot_spacer_h.max(0.0))).flex_shrink_0())
+                    }),
+            )
             .into_any_element()
     }
 
-    // === SCREEN 2: CULLING TABLE (INTERACTIVE LOUPE + ASDF TRIAGE) ===
-    fn render_cull(&self, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    // === SCREEN 2: CULLING TABLE (GEOMETRICALLY EXACT LOUPE + ASDF TRIAGE) ===
+    fn render_cull(
+        &self,
+        t: Theme,
+        viewport_w: f32,
+        viewport_h: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let Some(stack) = self.stacks.get(self.active_stack_idx) else {
             return div().size_full().into_any_element();
         };
+        let is_solo = stack.len() <= 1;
         let active_idx = self.cull_active_photo_idx().unwrap_or(stack.best_idx);
         let comp_idx = self.cull_compare_photo_idx(stack);
         let hero_img = self
@@ -883,6 +1025,31 @@ impl AteljeApp {
         let active_photo = &self.photos[active_idx];
         let (fx, fy) = self.loupe_focus;
 
+        // Exact aspect-fit geometry inside the hero pane so reticle matches loupe crop 1:1
+        let strip_h = if is_solo { 46.0 } else { 54.0 };
+        let pane_w = (viewport_w - 16.0 - 8.0 - 410.0).max(320.0);
+        let pane_h = (viewport_h - 48.0 - 8.0 - 8.0 - strip_h).max(260.0);
+        let photo_aspect = active_photo.aspect.max(0.2);
+        let (disp_w, disp_h) = if pane_w / pane_h > photo_aspect {
+            let h = pane_h;
+            (h * photo_aspect, h)
+        } else {
+            let w = pane_w;
+            (w, w / photo_aspect)
+        };
+        let img_origin_x = 8.0 + (pane_w - disp_w) * 0.5;
+        let img_origin_y = 48.0 + (pane_h - disp_h) * 0.5;
+
+        let loupe_aspect = if is_solo { 480.0 / 680.0 } else { 480.0 / 360.0 };
+        let (u0, v0, uw, vh) = loupe_crop_rect(
+            active_photo.width,
+            active_photo.height,
+            fx,
+            fy,
+            self.loupe_zoom,
+            loupe_aspect,
+        );
+
         div()
             .size_full()
             .px(px(8.))
@@ -897,7 +1064,7 @@ impl AteljeApp {
                     .flex()
                     .gap(px(8.))
                     .child(
-                        // Hero frame with draggable/clickable focus reticle
+                        // Hero pane with exact contain-fitted photo and pixel-accurate reticle
                         div()
                             .id("cull-hero-pane")
                             .relative()
@@ -906,61 +1073,69 @@ impl AteljeApp {
                             .rounded(px(18.))
                             .overflow_hidden()
                             .bg(t.surface_container())
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .cursor_crosshair()
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                                     this.dragging_reticle = true;
-                                    let vp = window.viewport_size();
-                                    let hero_w = (f32::from(vp.width) * 0.62).max(400.0);
-                                    let hero_h = (f32::from(vp.height) - 120.0).max(300.0);
-                                    let u = (f32::from(ev.position.x) - 8.0) / hero_w;
-                                    let v = (f32::from(ev.position.y) - 48.0) / hero_h;
+                                    let u = (f32::from(ev.position.x) - img_origin_x) / disp_w.max(1.0);
+                                    let v = (f32::from(ev.position.y) - img_origin_y) / disp_h.max(1.0);
                                     this.set_loupe_focus(u, v, cx);
                                 }),
                             )
-                            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
                                 if this.dragging_reticle {
-                                    let vp = window.viewport_size();
-                                    let hero_w = (f32::from(vp.width) * 0.62).max(400.0);
-                                    let hero_h = (f32::from(vp.height) - 120.0).max(300.0);
-                                    let u = (f32::from(ev.position.x) - 8.0) / hero_w;
-                                    let v = (f32::from(ev.position.y) - 48.0) / hero_h;
+                                    let u = (f32::from(ev.position.x) - img_origin_x) / disp_w.max(1.0);
+                                    let v = (f32::from(ev.position.y) - img_origin_y) / disp_h.max(1.0);
                                     this.set_loupe_focus(u, v, cx);
                                 }
                             }))
-                            .when_some(hero_img, |el, im| {
-                                el.child(img(im).size_full().rounded(px(18.)).object_fit(ObjectFit::Cover))
-                            })
                             .child(
-                                // Interactive focus reticle box + zoom pill
                                 div()
-                                    .absolute()
-                                    .left(relative((fx - 0.06).clamp(0.02, 0.86)))
-                                    .top(relative((fy - 0.08).clamp(0.02, 0.80)))
-                                    .w(px(96.))
-                                    .h(px(96.))
-                                    .rounded(px(16.))
-                                    .border_2()
-                                    .border_color(t.primary())
+                                    .relative()
+                                    .w(px(disp_w))
+                                    .h(px(disp_h))
+                                    .rounded(px(12.))
+                                    .overflow_hidden()
+                                    .when_some(hero_img, |el, im| {
+                                        el.child(img(im).size_full().object_fit(ObjectFit::Fill))
+                                    })
                                     .child(
+                                        // Exact 1:1 reticle matching loupe_crop_rect
                                         div()
-                                            .id("loupe-zoom-pill")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.cycle_loupe_zoom(cx);
-                                            }))
-                                            .cursor_pointer()
                                             .absolute()
-                                            .right(px(-2.))
-                                            .bottom(px(-24.))
-                                            .px(px(7.))
-                                            .py(px(2.))
-                                            .rounded_full()
-                                            .bg(t.primary())
-                                            .text_color(t.on_primary())
-                                            .text_xs()
-                                            .font_weight(FontWeight::EXTRA_BOLD)
-                                            .child(format!("{}×", self.loupe_zoom as u32)),
+                                            .left(relative(u0))
+                                            .top(relative(v0))
+                                            .w(relative(uw))
+                                            .h(relative(vh))
+                                            .rounded(px(12.))
+                                            .border_2()
+                                            .border_color(t.primary())
+                                            .child(
+                                                div()
+                                                    .id("loupe-zoom-pill")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.cycle_loupe_zoom(cx);
+                                                    }))
+                                                    .cursor_pointer()
+                                                    .absolute()
+                                                    .right(px(6.))
+                                                    .bottom(px(6.))
+                                                    .px(px(7.))
+                                                    .py(px(2.))
+                                                    .rounded_full()
+                                                    .bg(t.primary())
+                                                    .text_color(t.on_primary())
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::EXTRA_BOLD)
+                                                    .child(format!(
+                                                        "{:.0}×",
+                                                        self.loupe_zoom.round()
+                                                    )),
+                                            ),
                                     ),
                             )
                             .child(
@@ -999,7 +1174,7 @@ impl AteljeApp {
                             ),
                     )
                     .child(
-                        // Right synchronized comparison loupes
+                        // Right synchronized comparison loupes (single full-height loupe for solo photo!)
                         div()
                             .w(px(410.))
                             .h_full()
@@ -1009,37 +1184,51 @@ impl AteljeApp {
                             .child(self.render_loupe_card(
                                 t,
                                 best_loupe,
-                                "★ #1".into(),
+                                if is_solo {
+                                    format!("Loupe {:.0}×", self.loupe_zoom.round())
+                                } else {
+                                    "★ #1".into()
+                                },
                                 true,
                                 cx,
                             ))
-                            .child(self.render_loupe_card(
-                                t,
-                                comp_loupe,
-                                format!(
-                                    "#{}",
-                                    stack
-                                        .photo_indices
-                                        .iter()
-                                        .position(|&i| i == comp_idx)
-                                        .map(|p| p + 1)
-                                        .unwrap_or(2)
-                                ),
-                                self.photos[comp_idx].decision == PhotoDecision::Kept,
-                                cx,
-                            )),
+                            .when(!is_solo, |el| {
+                                el.child(self.render_loupe_card(
+                                    t,
+                                    comp_loupe,
+                                    format!(
+                                        "#{}",
+                                        stack
+                                            .photo_indices
+                                            .iter()
+                                            .position(|&i| i == comp_idx)
+                                            .map(|p| p + 1)
+                                            .unwrap_or(2)
+                                    ),
+                                    self.photos[comp_idx].decision == PhotoDecision::Kept,
+                                    cx,
+                                ))
+                            }),
                     ),
             )
             .child(
-                // Single-level bottom filmstrip + icon-driven triage bar (ASDF)
+                // Single-level bottom filmstrip (hidden for solo photos!) + icon-driven triage bar (ASDF)
                 div()
-                    .h(px(54.))
+                    .h(px(strip_h))
                     .w_full()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(10.))
-                    .child(
+                    .child(if is_solo {
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.on_surface_variant())
+                            .child(format!("{} × {}", active_photo.width, active_photo.height))
+                            .into_any_element()
+                    } else {
                         div()
                             .id("cull-strip")
                             .flex_1()
@@ -1094,8 +1283,9 @@ impl AteljeApp {
                                     );
                                 }
                                 th
-                            })),
-                    )
+                            }))
+                            .into_any_element()
+                    })
                     .child(
                         div()
                             .flex()
@@ -2155,7 +2345,7 @@ impl AteljeApp {
             )
     }
 
-    // === SOURCE / ALBUM POPOVER ===
+    // === VISUAL ALBUM PICKER POPOVER (COVER GRID, ZERO TEXT SLOP) ===
     fn render_source_popover(&self, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let adb_rows: Vec<(String, String, String)> = self
             .adb_devices
@@ -2171,7 +2361,7 @@ impl AteljeApp {
             .config
             .recent_folders
             .iter()
-            .take(5)
+            .take(4)
             .enumerate()
             .map(|(i, folder)| {
                 let name = folder
@@ -2182,7 +2372,6 @@ impl AteljeApp {
                 (i, name, folder.clone())
             })
             .collect();
-
         let gphotos_albums = self.gphotos_albums.clone();
         let gphotos_connected = self.gphotos_client.is_some();
         let gphotos_connecting = self.gphotos_connecting;
@@ -2192,6 +2381,15 @@ impl AteljeApp {
             .map(|c| c.account().to_string())
             .unwrap_or_default();
         let gphotos_error = self.gphotos_error.clone();
+
+        // Pair albums into crisp 2-column visual cover rows
+        let album_pairs: Vec<Vec<(usize, atelje_core::GPhotosAlbum)>> = gphotos_albums
+            .into_iter()
+            .enumerate()
+            .collect::<Vec<_>>()
+            .chunks(2)
+            .map(|c| c.to_vec())
+            .collect();
 
         div()
             .id("source-popover-backdrop")
@@ -2208,214 +2406,273 @@ impl AteljeApp {
                     .absolute()
                     .top(px(50.))
                     .left(px(12.))
-                    .w(px(320.))
-                    .p(px(12.))
-                    .rounded(px(22.))
+                    .w(px(490.))
+                    .p(px(14.))
+                    .rounded(px(24.))
                     .bg(t.surface_container())
                     .shadow(theme::dialog_shadow())
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
+                    .gap(px(10.))
+                    // Compact action row: Local Folder + Phone/Cloud pills
                     .child(
                         div()
-                            .id("pop-open-folder")
-                            .on_click(cx.listener(|this, _, _, cx| this.pick_local_folder(cx)))
-                            .cursor_pointer()
-                            .h(px(38.))
-                            .px(px(14.))
-                            .rounded_full()
-                            .bg(t.primary())
-                            .text_color(t.on_primary())
-                            .text_xs()
-                            .font_weight(FontWeight::EXTRA_BOLD)
                             .flex()
                             .items_center()
-                            .gap(px(8.))
-                            .child(icon("icons/folder.svg", px(15.), t.on_primary()))
-                            .child("Open local folder…"),
-                    )
-                    .when(!gphotos_connected, |el| {
-                        let label = if gphotos_connecting {
-                            "Connecting Google Photos…".to_string()
-                        } else if gphotos_error.is_some() {
-                            "Retry Google Photos".to_string()
-                        } else {
-                            "Connect Google Photos".to_string()
-                        };
-                        el.child(
-                            div()
-                                .id("pop-connect-gphotos")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.connect_google_photos(cx);
-                                }))
-                                .cursor_pointer()
-                                .h(px(36.))
-                                .px(px(12.))
-                                .rounded_full()
-                                .bg(t.surface_high())
-                                .hover(|s| s.bg(t.surface_highest()))
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(icon("icons/cloud.svg", px(14.), t.primary()))
-                                .child(
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .id("pop-open-folder")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pick_local_folder(cx);
+                                    }))
+                                    .cursor_pointer()
+                                    .h(px(36.))
+                                    .px(px(14.))
+                                    .rounded_full()
+                                    .bg(t.primary())
+                                    .text_color(t.on_primary())
+                                    .text_xs()
+                                    .font_weight(FontWeight::EXTRA_BOLD)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.))
+                                    .child(icon("icons/folder.svg", px(14.), t.on_primary()))
+                                    .child("Folder"),
+                            )
+                            .when(!gphotos_connected, |el| {
+                                let label = if gphotos_connecting {
+                                    "Connecting…"
+                                } else if gphotos_error.is_some() {
+                                    "Retry Cloud"
+                                } else {
+                                    "Google Photos"
+                                };
+                                el.child(
                                     div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(t.on_surface())
-                                        .child(label),
-                                ),
-                        )
-                    })
-                    .when(gphotos_connected, |el| {
-                        el.child(
-                            div()
-                                .px(px(8.))
-                                .pt(px(2.))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
+                                        .id("pop-connect-gphotos")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.connect_google_photos(cx);
+                                        }))
+                                        .cursor_pointer()
+                                        .h(px(36.))
+                                        .px(px(14.))
+                                        .rounded_full()
+                                        .bg(t.surface_high())
+                                        .hover(|s| s.bg(t.surface_highest()))
                                         .flex()
                                         .items_center()
-                                        .gap(px(6.))
-                                        .child(icon("icons/cloud.svg", px(13.), t.primary()))
+                                        .gap(px(7.))
+                                        .child(icon("icons/cloud.svg", px(14.), t.primary()))
                                         .child(
                                             div()
                                                 .text_xs()
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(t.on_surface())
-                                                .child("Google Photos"),
+                                                .child(label),
                                         ),
                                 )
-                                .child(
+                            })
+                            .when(gphotos_connected, |el| {
+                                el.child(
                                     div()
-                                        .text_xs()
-                                        .text_color(t.on_surface_variant())
-                                        .child(gphotos_account),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("gphotos-album-scroll")
-                                .max_h(px(230.))
-                                .overflow_y_scroll()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .children(gphotos_albums.into_iter().enumerate().map(|(i, alb)| {
-                                    let count_str = alb.item_count.to_string();
-                                    let title = alb.title.clone();
-                                    div()
-                                        .id(SharedString::from(format!("gp-alb-{i}")))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.open_gphotos_album(alb.clone(), cx);
-                                        }))
-                                        .cursor_pointer()
-                                        .h(px(34.))
-                                        .px(px(10.))
+                                        .h(px(36.))
+                                        .px(px(12.))
                                         .rounded_full()
-                                        .hover(|s| s.bg(t.surface_high()))
+                                        .bg(t.surface_low())
                                         .flex()
                                         .items_center()
-                                        .justify_between()
-                                        .gap(px(8.))
+                                        .gap(px(6.))
+                                        .child(icon("icons/cloud.svg", px(14.), t.primary()))
                                         .child(
                                             div()
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(t.on_surface())
-                                                .truncate()
-                                                .child(title),
-                                        )
+                                                .text_color(t.on_surface_variant())
+                                                .child(gphotos_account),
+                                        ),
+                                )
+                            })
+                            .when(self.adb_devices.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .ml_auto()
+                                        .h(px(36.))
+                                        .w(px(36.))
+                                        .rounded_full()
+                                        .bg(t.surface_low())
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .opacity(0.55)
+                                        .child(icon(
+                                            "icons/phone.svg",
+                                            px(14.),
+                                            t.on_surface_variant(),
+                                        )),
+                                )
+                            }),
+                    )
+                    // Connected phone ADB chips (only shown when a phone is plugged in)
+                    .when(!adb_rows.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .children(adb_rows.into_iter().map(|(serial, _model, alb)| {
+                                    let s = serial.clone();
+                                    let a = alb.clone();
+                                    div()
+                                        .id(SharedString::from(format!("adb-{serial}-{alb}")))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_adb_album(s.clone(), a.clone(), cx);
+                                        }))
+                                        .cursor_pointer()
+                                        .h(px(32.))
+                                        .px(px(11.))
+                                        .rounded_full()
+                                        .bg(t.surface_high())
+                                        .hover(|st| st.bg(t.surface_highest()))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(icon("icons/phone.svg", px(13.), t.primary()))
                                         .child(
                                             div()
                                                 .text_xs()
                                                 .font_weight(FontWeight::BOLD)
-                                                .text_color(t.on_surface_variant())
-                                                .child(count_str),
+                                                .text_color(t.on_surface())
+                                                .child(alb),
                                         )
                                 })),
                         )
                     })
-                    .children(adb_rows.into_iter().map(|(serial, model, alb)| {
-                        let s = serial.clone();
-                        let a = alb.clone();
-                        div()
-                            .id(SharedString::from(format!("adb-{serial}-{alb}")))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_adb_album(s.clone(), a.clone(), cx);
-                            }))
-                            .cursor_pointer()
-                            .h(px(36.))
-                            .px(px(12.))
-                            .rounded_full()
-                            .bg(t.surface_high())
-                            .hover(|st| st.bg(t.surface_highest()))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(icon("icons/phone.svg", px(14.), t.primary()))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(t.on_surface())
-                                            .child(alb),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(t.on_surface_variant())
-                                    .child(model),
-                            )
-                    }))
-                    .when(self.adb_devices.is_empty(), |el| {
+                    // Visual 2-column cover-card grid of Google Photos albums
+                    .when(gphotos_connected, |el| {
                         el.child(
                             div()
-                                .h(px(34.))
-                                .px(px(12.))
-                                .rounded_full()
-                                .bg(t.surface_low())
+                                .id("gphotos-album-scroll")
+                                .max_h(px(410.))
+                                .overflow_y_scroll()
                                 .flex()
-                                .items_center()
+                                .flex_col()
                                 .gap(px(8.))
-                                .text_xs()
-                                .text_color(t.on_surface_variant())
-                                .child(icon("icons/phone.svg", px(14.), t.on_surface_variant()))
-                                .child("Plug phone via USB (ADB) to browse"),
+                                .children(album_pairs.into_iter().enumerate().map(|(r, pair)| {
+                                    div()
+                                        .id(SharedString::from(format!("gp-row-{r}")))
+                                        .flex()
+                                        .gap(px(8.))
+                                        .w_full()
+                                        .children(pair.into_iter().map(|(i, alb)| {
+                                            let cover = self.gphotos_covers.get(&alb.media_key).cloned();
+                                            let count_str = alb.item_count.to_string();
+                                            let title = alb.title.clone();
+                                            let active = self.album_name == alb.title
+                                                && self.source_kind == SourceKind::GooglePhotos;
+                                            let mut card = div()
+                                                .id(SharedString::from(format!("gp-alb-{i}")))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.open_gphotos_album(alb.clone(), cx);
+                                                }))
+                                                .cursor_pointer()
+                                                .relative()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .h(px(106.))
+                                                .rounded(px(16.))
+                                                .overflow_hidden()
+                                                .bg(t.surface_high())
+                                                .hover(|s| s.opacity(0.94))
+                                                .when(active, |c| c.border_2().border_color(t.primary()));
+
+                                            if let Some(im) = cover {
+                                                card = card.child(
+                                                    img(im)
+                                                        .size_full()
+                                                        .rounded(px(16.))
+                                                        .object_fit(ObjectFit::Cover),
+                                                );
+                                            }
+
+                                            card
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(7.))
+                                                        .right(px(7.))
+                                                        .h(px(21.))
+                                                        .px(px(8.))
+                                                        .rounded_full()
+                                                        .bg(t.overlay_dark())
+                                                        .text_color(t.on_surface())
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::EXTRA_BOLD)
+                                                        .flex()
+                                                        .items_center()
+                                                        .child(count_str),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .absolute()
+                                                        .bottom_0()
+                                                        .left_0()
+                                                        .right_0()
+                                                        .px(px(10.))
+                                                        .py(px(7.))
+                                                        .bg(theme::hex_alpha(0x0A0A0C, 0xCC))
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(t.on_surface())
+                                                        .truncate()
+                                                        .child(title),
+                                                )
+                                        }))
+                                })),
                         )
                     })
-                    .children(recent_rows.into_iter().map(|(i, name, folder)| {
-                        div()
-                            .id(SharedString::from(format!("recent-{i}")))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.load_folder(folder.clone(), SourceKind::LocalFolder, cx);
-                            }))
-                            .cursor_pointer()
-                            .h(px(34.))
-                            .px(px(12.))
-                            .rounded_full()
-                            .hover(|s| s.bg(t.surface_high()))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(icon("icons/folder.svg", px(14.), t.on_surface_variant()))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.on_surface())
-                                    .child(name),
-                            )
-                    })),
+                    // Compact recent local folders strip
+                    .when(!recent_rows.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(5.))
+                                .pt(px(2.))
+                                .children(recent_rows.into_iter().map(|(i, name, folder)| {
+                                    div()
+                                        .id(SharedString::from(format!("recent-{i}")))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.load_folder(
+                                                folder.clone(),
+                                                SourceKind::LocalFolder,
+                                                cx,
+                                            );
+                                        }))
+                                        .cursor_pointer()
+                                        .h(px(30.))
+                                        .px(px(10.))
+                                        .rounded_full()
+                                        .bg(t.surface_low())
+                                        .hover(|s| s.bg(t.surface_high()))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(icon(
+                                            "icons/folder.svg",
+                                            px(12.),
+                                            t.on_surface_variant(),
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.on_surface_variant())
+                                                .child(name),
+                                        )
+                                })),
+                        )
+                    }),
             )
     }
 

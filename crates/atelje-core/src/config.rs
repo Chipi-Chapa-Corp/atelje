@@ -333,6 +333,8 @@ pub struct Config {
     pub hotkeys: HotkeyMap,
     pub recent_folders: Vec<PathBuf>,
     pub last_folder: Option<PathBuf>,
+    #[serde(default)]
+    pub gphotos_slot: Option<usize>,
     pub similarity_threshold: f32,
     pub ai: AiToolchain,
 }
@@ -347,6 +349,7 @@ impl Default for Config {
             hotkeys: HotkeyMap::default(),
             recent_folders: Vec::new(),
             last_folder: None,
+            gphotos_slot: None,
             similarity_threshold: 0.87,
             ai: AiToolchain::discover(),
         }

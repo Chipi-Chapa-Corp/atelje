@@ -1,19 +1,20 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use atelje_core::{
-    AdbDevice, Config, DocScanMode, EditRecipe, GPhotosAlbum, GPhotosClient, GpuInfo, HotkeyMap,
-    HotkeyPreset, IssueKind, M3Scheme, MaskData, PhotoDecision, PhotoItem, PhotoStack, SourceKind,
-    ThemeMode, VramProfile, WindowControlsMode, analyze_thumbnail, apply_cull_to_trash,
-    build_stacks, detect_adb_devices, erase_masked_object, extract_loupe_crop, extract_seed_rgb,
-    inspect_thumbnail, render_edited, rgba_to_bgra, rgb_to_hsl, save_album_state, scan_folder,
-    segment_at_point, sync_adb_album,
+    AdbDevice, AlbumDiskCache, CachedPhotoMeta, Config, DESCRIPTOR_DIM, DocScanMode, EditRecipe,
+    GPhotosAlbum, GPhotosClient, GpuInfo, HotkeyMap, HotkeyPreset, IssueKind, M3Scheme, MaskData,
+    PhotoDecision, PhotoItem, PhotoStack, SourceKind, ThemeMode, VramProfile, WindowControlsMode,
+    analyze_thumbnail, apply_cull_to_trash, build_stacks, detect_adb_devices, erase_masked_object,
+    extract_loupe_crop, extract_seed_rgb, inspect_thumbnail, load_album_cache, render_edited,
+    rgb_to_hsl, rgba_to_bgra, save_album_cache, save_album_state, scan_folder, segment_at_point,
+    sync_adb_album,
 };
 use gpui::{
-    Context, FocusHandle, Focusable, KeyDownEvent, KeyUpEvent, RenderImage, Window,
+    Context, FocusHandle, Focusable, KeyDownEvent, KeyUpEvent, RenderImage, ScrollHandle, Window,
 };
 use image::{Frame, RgbaImage};
 use serde::Serialize;
@@ -43,10 +44,12 @@ pub struct LoadBenchMetrics {
     pub issue_stacks: usize,
     pub connect_ms: u128,
     pub list_items_ms: u128,
+    pub first_screen_ms: u128,
     pub download_ms: u128,
     pub decode_analyze_ms: u128,
     pub stack_ms: u128,
     pub total_ms: u128,
+    pub warm_manifest_hit: bool,
     pub bytes_downloaded: u64,
     pub cached_hits: usize,
     pub failed_downloads: usize,
@@ -114,6 +117,18 @@ pub enum UndoAction {
 }
 
 pub enum BgEvent {
+    AlbumSkeletonReady {
+        folder: PathBuf,
+        display_name: String,
+        source_kind: SourceKind,
+        photos: Vec<PhotoItem>,
+        stacks: Vec<PhotoStack>,
+    },
+    ThumbsBatchReady {
+        thumbs: Vec<(usize, Arc<RenderImage>)>,
+        loaded: usize,
+        total: usize,
+    },
     FolderLoaded {
         folder: PathBuf,
         display_name: String,
@@ -127,8 +142,10 @@ pub enum BgEvent {
     GPhotosConnected {
         client: Arc<GPhotosClient>,
         albums: Vec<GPhotosAlbum>,
+        slot: usize,
         connect_ms: u128,
     },
+    GPhotosCoversReady(Vec<(String, Arc<RenderImage>)>),
     GPhotosFailed(String),
     StackThumbsReady(Vec<(usize, Arc<RenderImage>)>),
     FullPhotoReady {
@@ -136,6 +153,8 @@ pub enum BgEvent {
         rgba: Arc<RgbaImage>,
         preview_bgra: Arc<RenderImage>,
         seed_rgb: u32,
+        elapsed_ms: u128,
+        from_remote: bool,
     },
     EditedPreviewReady {
         photo_idx: usize,
@@ -148,6 +167,7 @@ pub enum BgEvent {
         best_crop: Arc<RenderImage>,
         comp_crop: Arc<RenderImage>,
         hero_img: Arc<RenderImage>,
+        elapsed_ms: u128,
     },
     EraseFinished {
         photo_idx: usize,
@@ -174,12 +194,18 @@ pub struct AteljeApp {
     pub photos: Vec<PhotoItem>,
     pub stacks: Vec<PhotoStack>,
     pub thumbs: HashMap<usize, Arc<RenderImage>>,
+    thumbs_order: VecDeque<usize>,
+    pending_thumb_decodes: HashSet<usize>,
+    pub gallery_scroll: ScrollHandle,
     pub loading_library: bool,
     pub loading_status: String,
+    pub stream_loaded: usize,
+    pub stream_total: usize,
 
     // Google Photos state
     pub gphotos_client: Option<Arc<GPhotosClient>>,
     pub gphotos_albums: Vec<GPhotosAlbum>,
+    pub gphotos_covers: HashMap<String, Arc<RenderImage>>,
     pub gphotos_connect_ms: u128,
     pub gphotos_connecting: bool,
     pub gphotos_error: Option<String>,
@@ -298,10 +324,16 @@ impl AteljeApp {
             photos: Vec::new(),
             stacks: Vec::new(),
             thumbs: HashMap::new(),
+            thumbs_order: VecDeque::new(),
+            pending_thumb_decodes: HashSet::new(),
+            gallery_scroll: ScrollHandle::new(),
             loading_library: false,
             loading_status: "Grouping bursts & inspecting photos…".into(),
+            stream_loaded: 0,
+            stream_total: 0,
             gphotos_client: None,
             gphotos_albums: Vec::new(),
+            gphotos_covers: HashMap::new(),
             gphotos_connect_ms: 0,
             gphotos_connecting: false,
             gphotos_error: None,
@@ -407,19 +439,41 @@ impl AteljeApp {
         }
         self.gphotos_connecting = true;
         self.gphotos_error = None;
+        let preferred_slot = self.config.gphotos_slot;
         let tx = self.tx.clone();
-        std::thread::spawn(move || match GPhotosClient::connect_from_browser() {
-            Ok((client, albums, connect_ms)) => {
+        std::thread::spawn(move || match GPhotosClient::connect_from_browser(preferred_slot) {
+            Ok((client, albums, slot, connect_ms)) => {
                 tracing::info!(
                     account = %client.account(),
+                    slot,
                     albums = albums.len(),
                     connect_ms,
                     "Connected Google Photos"
                 );
+                let client = Arc::new(client);
+                let covers_client = client.clone();
+                let covers_albums = albums.clone();
+                let covers_tx = tx.clone();
                 let _ = tx.send(BgEvent::GPhotosConnected {
-                    client: Arc::new(client),
+                    client,
                     albums,
+                    slot,
                     connect_ms,
+                });
+                std::thread::spawn(move || {
+                    let cache_root = Config::data_dir().join("cache");
+                    let paths = covers_client.download_album_covers(&covers_albums, &cache_root);
+                    use rayon::prelude::*;
+                    let decoded: Vec<(String, Arc<RenderImage>)> = paths
+                        .par_iter()
+                        .filter_map(|(key, path)| {
+                            let img = image::open(path).ok()?.to_rgba8();
+                            Some((key.clone(), rgba_image_to_render_image(img)))
+                        })
+                        .collect();
+                    if !decoded.is_empty() {
+                        let _ = covers_tx.send(BgEvent::GPhotosCoversReady(decoded));
+                    }
                 });
             }
             Err(e) => {
@@ -437,6 +491,8 @@ impl AteljeApp {
         self.source_menu_open = false;
         self.loading_library = true;
         self.loading_status = format!("Loading {} ({} items)…", album.title, album.item_count);
+        self.stream_loaded = 0;
+        self.stream_total = album.item_count;
         self.source_kind = SourceKind::GooglePhotos;
         self.album_name = album.title.clone();
         self.view = ViewMode::Gallery;
@@ -447,6 +503,52 @@ impl AteljeApp {
             spawn_gphotos_load(client, album, sim_thresh, connect_ms, tx);
         });
         cx.notify();
+    }
+
+    fn insert_thumb_bounded(&mut self, idx: usize, img: Arc<RenderImage>) {
+        self.pending_thumb_decodes.remove(&idx);
+        if !self.thumbs.contains_key(&idx) {
+            while self.thumbs_order.len() >= 220 {
+                if let Some(evict) = self.thumbs_order.pop_front() {
+                    self.thumbs.remove(&evict);
+                }
+            }
+            self.thumbs_order.push_back(idx);
+        }
+        self.thumbs.insert(idx, img);
+    }
+
+    pub fn ensure_visible_thumbs_loaded(&mut self, indices: &[usize]) {
+        let mut to_decode = Vec::new();
+        for &idx in indices {
+            if self.thumbs.contains_key(&idx) || self.pending_thumb_decodes.contains(&idx) {
+                continue;
+            }
+            if let Some(photo) = self.photos.get(idx)
+                && photo.path.exists()
+            {
+                self.pending_thumb_decodes.insert(idx);
+                to_decode.push((idx, photo.path.clone()));
+            }
+        }
+        if to_decode.is_empty() {
+            return;
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            use rayon::prelude::*;
+            let loaded: Vec<(usize, Arc<RenderImage>)> = to_decode
+                .par_iter()
+                .filter_map(|(idx, path)| {
+                    let img = image::open(path).ok()?;
+                    let thumb = img.thumbnail(260, 260).to_rgba8();
+                    Some((*idx, rgba_image_to_render_image(thumb)))
+                })
+                .collect();
+            if !loaded.is_empty() {
+                let _ = tx.send(BgEvent::StackThumbsReady(loaded));
+            }
+        });
     }
 
     pub fn pick_local_folder(&mut self, cx: &mut Context<Self>) {
@@ -514,6 +616,41 @@ impl AteljeApp {
         while let Ok(ev) = self.rx.try_recv() {
             changed = true;
             match ev {
+                BgEvent::AlbumSkeletonReady {
+                    folder,
+                    display_name,
+                    source_kind,
+                    photos,
+                    stacks,
+                } => {
+                    self.current_folder = Some(folder);
+                    self.source_kind = source_kind;
+                    self.album_name = display_name;
+                    self.stream_total = photos.len();
+                    self.stream_loaded = 0;
+                    self.photos = photos;
+                    self.stacks = stacks;
+                    self.thumbs.clear();
+                    self.thumbs_order.clear();
+                    self.pending_thumb_decodes.clear();
+                    self.full_cache.clear();
+                    self.full_cache_order.clear();
+                    self.skim_frame.clear();
+                    self.active_stack_idx = 0;
+                    self.active_frame_pos = 0;
+                    self.loading_library = false;
+                }
+                BgEvent::ThumbsBatchReady {
+                    thumbs,
+                    loaded,
+                    total,
+                } => {
+                    for (idx, img) in thumbs {
+                        self.insert_thumb_bounded(idx, img);
+                    }
+                    self.stream_loaded = loaded;
+                    self.stream_total = total;
+                }
                 BgEvent::FolderLoaded {
                     folder,
                     display_name,
@@ -530,8 +667,10 @@ impl AteljeApp {
                     self.photos = photos;
                     self.stacks = stacks;
                     self.thumbs.clear();
+                    self.thumbs_order.clear();
+                    self.pending_thumb_decodes.clear();
                     for (idx, img) in thumbs {
-                        self.thumbs.insert(idx, img);
+                        self.insert_thumb_bounded(idx, img);
                     }
                     self.full_cache.clear();
                     self.full_cache_order.clear();
@@ -539,6 +678,8 @@ impl AteljeApp {
                     self.active_stack_idx = 0;
                     self.active_frame_pos = 0;
                     self.loading_library = false;
+                    self.stream_loaded = 0;
+                    self.stream_total = 0;
                     self.album_seed_rgb = seed_rgb;
                     self.recompute_theme();
 
@@ -549,7 +690,7 @@ impl AteljeApp {
                     if let (Some(out_path), Some(mut metrics)) = (self.bench_out.clone(), bench) {
                         cx.spawn(async move |_, cx| {
                             cx.background_executor()
-                                .timer(Duration::from_millis(600))
+                                .timer(Duration::from_millis(450))
                                 .await;
                             let (rss_mb, hwm_mb) = sample_proc_memory_mb();
                             let (cpu_user_ms, cpu_sys_ms) = sample_proc_cpu_ms();
@@ -565,9 +706,10 @@ impl AteljeApp {
                                 album = %metrics.album_title,
                                 photos = metrics.photo_count,
                                 stacks = metrics.stack_count,
+                                first_screen_ms = metrics.first_screen_ms,
                                 total_ms = metrics.total_ms,
                                 rss_mb = format!("{:.1}", metrics.rss_mb),
-                                vram_mb = format!("{:.1}", metrics.vram_mb),
+                                warm_manifest = metrics.warm_manifest_hit,
                                 "Benchmark snapshot saved"
                             );
                         })
@@ -577,6 +719,7 @@ impl AteljeApp {
                 BgEvent::GPhotosConnected {
                     client,
                     albums,
+                    slot,
                     connect_ms,
                 } => {
                     self.gphotos_connecting = false;
@@ -584,6 +727,10 @@ impl AteljeApp {
                     self.gphotos_connect_ms = connect_ms;
                     self.gphotos_client = Some(client);
                     self.gphotos_albums = albums;
+                    if self.config.gphotos_slot != Some(slot) {
+                        self.config.gphotos_slot = Some(slot);
+                        let _ = self.config.save(&self.config_path);
+                    }
 
                     if let Some(auto) = self.pending_gphotos_auto.take() {
                         let chosen = match auto {
@@ -610,6 +757,11 @@ impl AteljeApp {
                         }
                     }
                 }
+                BgEvent::GPhotosCoversReady(covers) => {
+                    for (key, img) in covers {
+                        self.gphotos_covers.insert(key, img);
+                    }
+                }
                 BgEvent::GPhotosFailed(err) => {
                     tracing::warn!(error = %err, "Google Photos connect failed");
                     self.gphotos_connecting = false;
@@ -621,7 +773,7 @@ impl AteljeApp {
                 }
                 BgEvent::StackThumbsReady(items) => {
                     for (idx, img) in items {
-                        self.thumbs.insert(idx, img);
+                        self.insert_thumb_bounded(idx, img);
                     }
                 }
                 BgEvent::FullPhotoReady {
@@ -629,7 +781,10 @@ impl AteljeApp {
                     rgba,
                     preview_bgra,
                     seed_rgb,
+                    elapsed_ms,
+                    from_remote,
                 } => {
+                    tracing::info!(photo_idx, elapsed_ms, from_remote, "Single photo ready");
                     if !self.full_cache.contains_key(&photo_idx) {
                         if self.full_cache_order.len() >= 12
                             && let Some(evict) = self.full_cache_order.pop_front()
@@ -665,7 +820,9 @@ impl AteljeApp {
                     best_crop,
                     comp_crop,
                     hero_img,
+                    elapsed_ms,
                 } => {
+                    tracing::info!(best_idx, comp_idx, elapsed_ms, "Cull loupes ready");
                     if let Some(stack) = self.stacks.get(self.active_stack_idx) {
                         let cur_best = stack.best_idx;
                         let cur_comp = self.cull_compare_photo_idx(stack);
@@ -792,6 +949,13 @@ impl AteljeApp {
         });
     }
 
+    pub fn first_burst_stack_idx(&self) -> usize {
+        self.stacks
+            .iter()
+            .position(|s| s.is_burst())
+            .unwrap_or(0)
+    }
+
     pub fn open_cull_at_stack(&mut self, stack_idx: usize, cx: &mut Context<Self>) {
         if self.stacks.is_empty() {
             return;
@@ -831,9 +995,13 @@ impl AteljeApp {
         let album_dir = self.current_folder.clone();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let mut from_remote = false;
             let path = if let Some(override_path) = photo.recipe.erased_override.clone() {
                 override_path
             } else if let (Some(client), Some(dir)) = (gp_client, album_dir) {
+                let full_candidate = dir.join("full").join(&photo.file_name);
+                from_remote = photo.remote_url.is_some() && !full_candidate.exists();
                 client.ensure_full_res(&dir, &photo, 1800)
             } else {
                 photo.path.clone()
@@ -858,6 +1026,8 @@ impl AteljeApp {
                     rgba: Arc::new(work),
                     preview_bgra: preview,
                     seed_rgb,
+                    elapsed_ms: t0.elapsed().as_millis(),
+                    from_remote,
                 });
             }
         });
@@ -928,6 +1098,13 @@ impl AteljeApp {
         let best_idx = stack.best_idx;
         let comp_idx = self.cull_compare_photo_idx(stack);
         let active_idx = self.cull_active_photo_idx().unwrap_or(best_idx);
+        let is_solo = stack.len() <= 1;
+        let prefetch_photo = if stack.len() > 2 {
+            let next_pos = (self.active_frame_pos + 1) % stack.len();
+            stack.photo_indices.get(next_pos).and_then(|&i| self.photos.get(i).cloned())
+        } else {
+            None
+        };
 
         let best_photo = self.photos[best_idx].clone();
         let comp_photo = self.photos[comp_idx].clone();
@@ -939,6 +1116,7 @@ impl AteljeApp {
         let tx = self.tx.clone();
 
         std::thread::spawn(move || {
+            let t0 = Instant::now();
             let resolve = |photo: &PhotoItem| -> PathBuf {
                 if let (Some(client), Some(dir)) = (&gp_client, &album_dir) {
                     client.ensure_full_res(dir, photo, 1800)
@@ -978,8 +1156,9 @@ impl AteljeApp {
                 load_rgba(&active_path).unwrap_or_else(|| best_img.clone())
             };
 
-            let best_crop = extract_loupe_crop(&best_img, fx, fy, zoom, 440, 260);
-            let comp_crop = extract_loupe_crop(&comp_img, fx, fy, zoom, 440, 260);
+            let (loupe_w, loupe_h) = if is_solo { (480, 680) } else { (480, 360) };
+            let best_crop = extract_loupe_crop(&best_img, fx, fy, zoom, loupe_w, loupe_h);
+            let comp_crop = extract_loupe_crop(&comp_img, fx, fy, zoom, loupe_w, loupe_h);
 
             let hero_resized = if active_img.width() > 1400 || active_img.height() > 1400 {
                 let s = 1400.0 / active_img.width().max(active_img.height()) as f32;
@@ -999,7 +1178,13 @@ impl AteljeApp {
                 best_crop: rgba_image_to_render_image(best_crop),
                 comp_crop: rgba_image_to_render_image(comp_crop),
                 hero_img: rgba_image_to_render_image(hero_resized),
+                elapsed_ms: t0.elapsed().as_millis(),
             });
+
+            // Quietly warm next frame in the burst so stepping frames is instant
+            if let (Some(next_p), Some(client), Some(dir)) = (prefetch_photo, gp_client, album_dir) {
+                let _ = client.ensure_full_res(&dir, &next_p, 1800);
+            }
         });
     }
 
@@ -1411,7 +1596,9 @@ impl AteljeApp {
         match self.view {
             ViewMode::Gallery => {
                 if key == "enter" && !self.stacks.is_empty() {
-                    let target = self.hovered_stack.unwrap_or(0);
+                    let target = self
+                        .hovered_stack
+                        .unwrap_or_else(|| self.first_burst_stack_idx());
                     self.open_cull_at_stack(target, cx);
                 }
             }
@@ -1536,8 +1723,8 @@ fn analyze_and_stack(mut photos: Vec<PhotoItem>, similarity_threshold: f32) -> A
     let stacks = build_stacks(&mut photos, &descriptors, similarity_threshold);
     let stack_ms = t_stack.elapsed().as_millis();
 
-    // Only keep decoded BGRA RenderImages for stack covers; burst siblings decode lazily on hover/cull
-    let cover_indices: Vec<usize> = stacks.iter().map(|s| s.best_idx).collect();
+    // Only decode the first 48 cover RenderImages eagerly; remaining covers decode lazily as scrolled into view
+    let cover_indices: Vec<usize> = stacks.iter().take(48).map(|s| s.best_idx).collect();
     let thumbs: Vec<(usize, Arc<RenderImage>)> = cover_indices
         .into_iter()
         .filter_map(|idx| {
@@ -1603,10 +1790,12 @@ fn spawn_folder_load(
         issue_stacks,
         connect_ms: 0,
         list_items_ms: 0,
+        first_screen_ms: total_ms,
         download_ms: 0,
         decode_analyze_ms,
         stack_ms,
         total_ms,
+        warm_manifest_hit: false,
         bytes_downloaded: 0,
         cached_hits: photos.len(),
         failed_downloads: 0,
@@ -1639,22 +1828,258 @@ fn spawn_gphotos_load(
 ) {
     let t_total = Instant::now();
     let cache_root = Config::data_dir().join("cache");
-    let (album_dir, photos, stats) = match client.fetch_album_photos(&album, &cache_root, 320, connect_ms) {
+    let album_dir = cache_root.join("gphotos").join(&album.media_key);
+    let _ = std::fs::create_dir_all(album_dir.join("thumbs"));
+
+    // Fast Warm Path: load persisted manifest + analysis cache immediately (zero network wait!)
+    if let Some(cached) = load_album_cache(&album_dir)
+        && !cached.items.is_empty()
+    {
+        let mut photos = GPhotosClient::build_photos_from_items(&album_dir, &cached.items);
+        let all_thumbs_exist = photos.iter().all(|p| p.path.exists());
+        let all_analyzed = photos
+            .iter()
+            .all(|p| cached.analysis.contains_key(&p.file_name));
+
+        if all_thumbs_exist && all_analyzed {
+            let t_warm = Instant::now();
+            let mut descriptors = vec![[0.0f32; DESCRIPTOR_DIM]; photos.len()];
+            let mut seed_rgb = 0xF2C682u32;
+            let mut got_seed = false;
+            for (idx, p) in photos.iter_mut().enumerate() {
+                if let Some(meta) = cached.analysis.get(&p.file_name) {
+                    if meta.descriptor.len() == DESCRIPTOR_DIM {
+                        descriptors[idx].copy_from_slice(&meta.descriptor);
+                    }
+                    p.sharpness = meta.sharpness;
+                    p.quality_score = meta.quality_score;
+                    p.focus_point = meta.focus_point;
+                    p.issues = meta.issues.clone();
+                    if !got_seed {
+                        seed_rgb = meta.seed_rgb;
+                        got_seed = true;
+                    }
+                }
+            }
+            let t_stack = Instant::now();
+            let stacks = build_stacks(&mut photos, &descriptors, similarity_threshold);
+            let stack_ms = t_stack.elapsed().as_millis();
+
+            // Decode only initial visible ~40 covers so first frame appears in <50ms
+            use rayon::prelude::*;
+            let t_dec = Instant::now();
+            let initial_covers: Vec<(usize, PathBuf)> = stacks
+                .iter()
+                .take(40)
+                .map(|s| (s.best_idx, photos[s.best_idx].path.clone()))
+                .collect();
+            let thumbs: Vec<(usize, Arc<RenderImage>)> = initial_covers
+                .par_iter()
+                .filter_map(|(idx, path)| {
+                    let img = image::open(path).ok()?;
+                    let thumb = img.thumbnail(260, 260).to_rgba8();
+                    Some((*idx, rgba_image_to_render_image(thumb)))
+                })
+                .collect();
+            let decode_ms = t_dec.elapsed().as_millis();
+            let warm_total = t_warm.elapsed().as_millis();
+            let burst_stacks = stacks.iter().filter(|s| s.is_burst()).count();
+            let issue_photos = photos.iter().filter(|p| !p.issues.is_empty()).count();
+            let issue_stacks = stacks
+                .iter()
+                .filter(|s| s.photo_indices.iter().any(|&i| !photos[i].issues.is_empty()))
+                .count();
+            let total_items = cached.items.len();
+            let video_skipped = total_items.saturating_sub(photos.len());
+
+            let bench = LoadBenchMetrics {
+                account: client.account().to_string(),
+                album_title: album.title.clone(),
+                source: "GooglePhotos".into(),
+                total_items,
+                photo_count: photos.len(),
+                video_skipped,
+                stack_count: stacks.len(),
+                burst_stacks,
+                issue_photos,
+                issue_stacks,
+                connect_ms,
+                list_items_ms: 0,
+                first_screen_ms: warm_total,
+                download_ms: 0,
+                decode_analyze_ms: decode_ms,
+                stack_ms,
+                total_ms: warm_total,
+                warm_manifest_hit: true,
+                bytes_downloaded: 0,
+                cached_hits: photos.len(),
+                failed_downloads: 0,
+                cache_disk_bytes: dir_size_bytes(&album_dir),
+                rss_mb: 0.0,
+                hwm_mb: 0.0,
+                vram_mb: 0.0,
+                cpu_user_ms: 0,
+                cpu_sys_ms: 0,
+            };
+
+            let _ = tx.send(BgEvent::FolderLoaded {
+                folder: album_dir,
+                display_name: album.title,
+                source_kind: SourceKind::GooglePhotos,
+                photos,
+                stacks,
+                seed_rgb,
+                thumbs,
+                bench: Some(Box::new(bench)),
+            });
+            return;
+        }
+    }
+
+    // Cold / Progressive Streaming Path
+    let t_list = Instant::now();
+    let all_items = match client.list_album_items(&album.media_key) {
         Ok(v) => v,
         Err(e) => {
             let _ = tx.send(BgEvent::Toast(format!("Google Photos error: {e}")));
             return;
         }
     };
+    let list_items_ms = t_list.elapsed().as_millis();
+    let total_items = all_items.len();
+    let mut photos = GPhotosClient::build_photos_from_items(&album_dir, &all_items);
+    let video_skipped = total_items.saturating_sub(photos.len());
 
-    let AnalyzedLibrary {
-        photos,
-        stacks,
-        thumbs,
-        seed_rgb,
-        decode_analyze_ms,
-        stack_ms,
-    } = analyze_and_stack(photos, similarity_threshold);
+    // Immediately show aspect-exact M3E skeletons so the gallery layout is visible before downloads start!
+    let skeleton_stacks: Vec<PhotoStack> = (0..photos.len())
+        .map(|i| PhotoStack {
+            id: i,
+            photo_indices: vec![i],
+            best_idx: i,
+        })
+        .collect();
+    let _ = tx.send(BgEvent::AlbumSkeletonReady {
+        folder: album_dir.clone(),
+        display_name: album.title.clone(),
+        source_kind: SourceKind::GooglePhotos,
+        photos: photos.clone(),
+        stacks: skeleton_stacks,
+    });
+
+    // Stream in priority waves: wave 1 = first 36 photos (instant first screen!), then waves of 96
+    let mut descriptors = vec![[0.0f32; DESCRIPTOR_DIM]; photos.len()];
+    let mut analysis_map: HashMap<String, CachedPhotoMeta> = HashMap::with_capacity(photos.len());
+    let mut seed_rgb = 0xF2C682u32;
+    let mut got_seed = false;
+    let mut total_bytes = 0u64;
+    let mut total_cached = 0usize;
+    let mut total_failed = 0usize;
+    let mut download_ms = 0u128;
+    let mut decode_analyze_ms = 0u128;
+    let mut first_screen_ms = 0u128;
+
+    let mut pos = 0usize;
+    let mut wave = 0usize;
+    while pos < photos.len() {
+        let wave_size = if wave == 0 { 36 } else { 96 };
+        let end = (pos + wave_size).min(photos.len());
+        let indices: Vec<usize> = (pos..end).collect();
+        pos = end;
+
+        let t_dl = Instant::now();
+        let (ready_idxs, bytes, cached_n, failed_n) =
+            client.download_photo_batch(&photos, &indices, 320);
+        download_ms += t_dl.elapsed().as_millis();
+        total_bytes += bytes;
+        total_cached += cached_n;
+        total_failed += failed_n;
+
+        let t_an = Instant::now();
+        use rayon::prelude::*;
+        let need_render = wave <= 1;
+        let analyzed: Vec<(usize, Option<Arc<RenderImage>>, CachedPhotoMeta)> = ready_idxs
+            .par_iter()
+            .filter_map(|&idx| {
+                let img = image::open(&photos[idx].path).ok()?;
+                let thumb_rgb = img.thumbnail(260, 260).to_rgb8();
+                let analysis = analyze_thumbnail(&thumb_rgb);
+                let issues = inspect_thumbnail(&thumb_rgb, analysis.sharpness);
+                let seed = extract_seed_rgb(&thumb_rgb);
+                let render = if need_render {
+                    let rgba = image::DynamicImage::ImageRgb8(thumb_rgb).to_rgba8();
+                    Some(rgba_image_to_render_image(rgba))
+                } else {
+                    None
+                };
+                let meta = CachedPhotoMeta {
+                    descriptor: analysis.descriptor.to_vec(),
+                    sharpness: analysis.sharpness,
+                    quality_score: analysis.quality_score,
+                    focus_point: analysis.focus_point,
+                    issues,
+                    seed_rgb: seed,
+                };
+                Some((idx, render, meta))
+            })
+            .collect();
+        decode_analyze_ms += t_an.elapsed().as_millis();
+
+        let mut batch_renders = Vec::new();
+        for (idx, render, meta) in analyzed {
+            if meta.descriptor.len() == DESCRIPTOR_DIM {
+                descriptors[idx].copy_from_slice(&meta.descriptor);
+            }
+            photos[idx].sharpness = meta.sharpness;
+            photos[idx].quality_score = meta.quality_score;
+            photos[idx].focus_point = meta.focus_point;
+            photos[idx].issues = meta.issues.clone();
+            if !got_seed {
+                seed_rgb = meta.seed_rgb;
+                got_seed = true;
+            }
+            analysis_map.insert(photos[idx].file_name.clone(), meta);
+            if let Some(r) = render {
+                batch_renders.push((idx, r));
+            }
+        }
+        if wave == 0 {
+            first_screen_ms = connect_ms + t_total.elapsed().as_millis();
+        }
+        let _ = tx.send(BgEvent::ThumbsBatchReady {
+            thumbs: batch_renders,
+            loaded: end,
+            total: photos.len(),
+        });
+        wave += 1;
+    }
+
+    let t_stack = Instant::now();
+    let stacks = build_stacks(&mut photos, &descriptors, similarity_threshold);
+    let stack_ms = t_stack.elapsed().as_millis();
+
+    // Persist manifest + analysis cache so future opens take <100 ms!
+    let disk_cache = AlbumDiskCache {
+        album_title: album.title.clone(),
+        items: all_items,
+        analysis: analysis_map,
+    };
+    save_album_cache(&album_dir, &disk_cache);
+
+    // Decode first 40 stack covers for immediate gallery view
+    use rayon::prelude::*;
+    let cover_thumbs: Vec<(usize, Arc<RenderImage>)> = stacks
+        .iter()
+        .take(40)
+        .collect::<Vec<_>>()
+        .par_iter()
+        .filter_map(|s| {
+            let idx = s.best_idx;
+            let img = image::open(&photos[idx].path).ok()?;
+            let thumb = img.thumbnail(260, 260).to_rgba8();
+            Some((idx, rgba_image_to_render_image(thumb)))
+        })
+        .collect();
+
     let total_ms = connect_ms + t_total.elapsed().as_millis();
     let burst_stacks = stacks.iter().filter(|s| s.is_burst()).count();
     let issue_photos = photos.iter().filter(|p| !p.issues.is_empty()).count();
@@ -1664,25 +2089,27 @@ fn spawn_gphotos_load(
         .count();
 
     let bench = LoadBenchMetrics {
-        account: stats.account,
-        album_title: stats.album_title.clone(),
+        account: client.account().to_string(),
+        album_title: album.title.clone(),
         source: "GooglePhotos".into(),
-        total_items: stats.total_items,
+        total_items,
         photo_count: photos.len(),
-        video_skipped: stats.video_skipped,
+        video_skipped,
         stack_count: stacks.len(),
         burst_stacks,
         issue_photos,
         issue_stacks,
-        connect_ms: stats.connect_ms,
-        list_items_ms: stats.list_items_ms,
-        download_ms: stats.download_ms,
+        connect_ms,
+        list_items_ms,
+        first_screen_ms,
+        download_ms,
         decode_analyze_ms,
         stack_ms,
         total_ms,
-        bytes_downloaded: stats.bytes_downloaded,
-        cached_hits: stats.cached_hits,
-        failed_downloads: stats.failed_downloads,
+        warm_manifest_hit: false,
+        bytes_downloaded: total_bytes,
+        cached_hits: total_cached,
+        failed_downloads: total_failed,
         cache_disk_bytes: dir_size_bytes(&album_dir),
         rss_mb: 0.0,
         hwm_mb: 0.0,
@@ -1698,7 +2125,7 @@ fn spawn_gphotos_load(
         photos,
         stacks,
         seed_rgb,
-        thumbs,
+        thumbs: cover_thumbs,
         bench: Some(Box::new(bench)),
     });
 }

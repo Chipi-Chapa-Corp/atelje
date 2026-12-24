@@ -992,16 +992,44 @@ pub fn rgba_to_bgra(mut img: RgbaImage) -> RgbaImage {
     img
 }
 
-/// Extracts a zoomed crop around normalized `(fx, fy)` at zoom factor `zoom` (`1.0..=4.0`).
+/// Computes exact normalized crop rectangle `(u0, v0, uw, vh)` matching `extract_loupe_crop`.
+pub fn loupe_crop_rect(
+    img_w: u32,
+    img_h: u32,
+    fx: f32,
+    fy: f32,
+    zoom: f32,
+    out_aspect: f32,
+) -> (f32, f32, f32, f32) {
+    let sw = img_w.max(1) as f32;
+    let sh = img_h.max(1) as f32;
+    let z = zoom.clamp(1.0, 6.0);
+    let aspect = out_aspect.max(0.1);
+    let mut crop_w = (sw / z).clamp(32.0, sw);
+    let mut crop_h = crop_w / aspect;
+    if crop_h > sh {
+        crop_h = sh;
+        crop_w = (crop_h * aspect).clamp(32.0, sw);
+    }
+    let x0 = (fx * sw - crop_w * 0.5).clamp(0.0, (sw - crop_w).max(0.0));
+    let y0 = (fy * sh - crop_h * 0.5).clamp(0.0, (sh - crop_h).max(0.0));
+    (x0 / sw, y0 / sh, (crop_w / sw).min(1.0), (crop_h / sh).min(1.0))
+}
+
+/// Extracts a zoomed crop around normalized `(fx, fy)` at zoom factor `zoom` (`1.0..=6.0`).
 pub fn extract_loupe_crop(src: &RgbaImage, fx: f32, fy: f32, zoom: f32, out_w: u32, out_h: u32) -> RgbaImage {
+    let out_aspect = out_w.max(1) as f32 / out_h.max(1) as f32;
+    let (u0, v0, uw, vh) = loupe_crop_rect(src.width(), src.height(), fx, fy, zoom, out_aspect);
     let sw = src.width().max(1) as f32;
     let sh = src.height().max(1) as f32;
-    let crop_w = (sw / zoom.clamp(1.0, 6.0)).clamp(32.0, sw);
-    let crop_h = (crop_w * out_h as f32 / out_w.max(1) as f32).clamp(32.0, sh);
-    let x0 = (fx * sw - crop_w * 0.5).clamp(0.0, (sw - crop_w).max(0.0)) as u32;
-    let y0 = (fy * sh - crop_h * 0.5).clamp(0.0, (sh - crop_h).max(0.0)) as u32;
-    let cw = (crop_w as u32).min(src.width().saturating_sub(x0)).max(1);
-    let ch = (crop_h as u32).min(src.height().saturating_sub(y0)).max(1);
+    let x0 = (u0 * sw).round() as u32;
+    let y0 = (v0 * sh).round() as u32;
+    let cw = (uw * sw).round().max(1.0) as u32;
+    let ch = (vh * sh).round().max(1.0) as u32;
+    let x0 = x0.min(src.width().saturating_sub(1));
+    let y0 = y0.min(src.height().saturating_sub(1));
+    let cw = cw.min(src.width().saturating_sub(x0)).max(1);
+    let ch = ch.min(src.height().saturating_sub(y0)).max(1);
     let view = image::imageops::crop_imm(src, x0, y0, cw, ch).to_image();
     image::imageops::resize(&view, out_w, out_h, image::imageops::FilterType::Triangle)
 }
@@ -1054,5 +1082,14 @@ mod tests {
         let mask = segment_at_point(&img, 0.5, 0.5);
         assert!(mask.sample(0.5, 0.5) > 0.8);
         assert!(mask.sample(0.05, 0.05) < 0.2);
+    }
+
+    #[test]
+    fn loupe_crop_rect_matches_zoom_and_stays_in_bounds() {
+        let (u0, v0, uw, vh) = loupe_crop_rect(1800, 1200, 0.5, 0.5, 2.0, 440.0 / 260.0);
+        assert!((uw - 0.5).abs() < 0.01);
+        assert!(u0 >= 0.0 && v0 >= 0.0 && u0 + uw <= 1.001 && v0 + vh <= 1.001);
+        let (_, _, uw4, _) = loupe_crop_rect(1800, 1200, 0.99, 0.99, 4.0, 440.0 / 260.0);
+        assert!((uw4 - 0.25).abs() < 0.01);
     }
 }

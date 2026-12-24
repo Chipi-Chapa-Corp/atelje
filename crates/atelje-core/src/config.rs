@@ -16,17 +16,17 @@ pub enum VramProfile {
 impl VramProfile {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Lazy => "Lazy",
-            Self::Hybrid => "Hybrid",
-            Self::Speed => "Speed",
+            Self::Lazy => "Eco",
+            Self::Hybrid => "Balanced",
+            Self::Speed => "Instant",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::Lazy => "1.5 GB idle, loads heavy models on demand",
-            Self::Hybrid => "6.3 GB resident, FLUX cached in RAM",
-            Self::Speed => "13.5 GB resident, zero wait across all models",
+            Self::Lazy => "1.5 GB VRAM — loads heavy erase model on demand, unloads right after",
+            Self::Hybrid => "6 GB VRAM — keeps fast tools ready; erase loads from OS disk cache",
+            Self::Speed => "13.5 GB VRAM — keeps all local AI models hot in VRAM for zero wait",
         }
     }
 
@@ -93,8 +93,8 @@ impl WindowControlsMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "Auto",
-            Self::Show => "Always show",
-            Self::Hide => "Hide (tiling WM)",
+            Self::Show => "Show",
+            Self::Hide => "Hide",
         }
     }
 

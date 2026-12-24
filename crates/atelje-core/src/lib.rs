@@ -3,6 +3,7 @@ pub mod gphotos;
 pub mod hct;
 pub mod inspector;
 pub mod library;
+pub mod metadata;
 pub mod pipeline;
 pub mod stacks;
 
@@ -21,6 +22,7 @@ pub use library::{
     apply_cull_to_trash, detect_adb_devices, is_supported_image, save_album_state, scan_folder,
     scan_subfolders, sync_adb_album,
 };
+pub use metadata::{inject_jpeg_metadata, save_jpeg_preserving_metadata};
 pub use pipeline::{
     BlendMode, ColorPickParams, CropDocParams, DocScanMode, DoubleExposureParams, EditRecipe,
     MaskData, PickedColor, ToneParams, erase_masked_object, extract_loupe_crop, loupe_crop_rect,

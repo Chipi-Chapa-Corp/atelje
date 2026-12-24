@@ -2,6 +2,7 @@
 
 mod app;
 mod icons;
+mod smooth_scroll;
 mod theme;
 mod views;
 

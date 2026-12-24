@@ -547,6 +547,101 @@ impl GPhotosClient {
         }
     }
 
+    /// Downloads the original untouched file (`=d`) with full EXIF metadata for lossless editing & save.
+    pub fn ensure_original_res(&self, album_dir: &Path, photo: &PhotoItem) -> PathBuf {
+        let Some(url_base) = photo.remote_url.as_deref() else {
+            return photo.path.clone();
+        };
+        let orig_path = album_dir.join("orig").join(&photo.file_name);
+        if orig_path.exists() {
+            return orig_path;
+        }
+        if let Some(parent) = orig_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let full_url = format!("{url_base}=d");
+        if let Ok(resp) = self.http.get(&full_url).header(USER_AGENT, BROWSER_UA).send()
+            && resp.status().is_success()
+            && let Ok(bytes) = resp.bytes()
+        {
+            let tmp = orig_path.with_extension("tmp");
+            if fs::write(&tmp, &bytes).is_ok() && fs::rename(&tmp, &orig_path).is_ok() {
+                return orig_path;
+            }
+        }
+        self.ensure_full_res(album_dir, photo, 2400)
+    }
+
+    /// Uploads a JPEG to Google Photos via resumable web upload, optionally adds to `album_key`
+    /// and removes `replace_media_key` from the album only after upload+add succeed.
+    pub fn upload_photo_to_album(
+        &self,
+        jpeg_path: &Path,
+        album_key: Option<&str>,
+        replace_media_key: Option<&str>,
+    ) -> Result<String> {
+        let bytes = fs::read(jpeg_path)?;
+        let file_name = jpeg_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("photo_edited.jpg");
+
+        // 1. Initiate resumable upload session
+        let init_resp = self
+            .http
+            .post("https://photos.google.com/_/upload/uploadmedia/interactive")
+            .header(USER_AGENT, BROWSER_UA)
+            .header(ORIGIN, "https://photos.google.com")
+            .header(REFERER, "https://photos.google.com/")
+            .header("X-Goog-Upload-Command", "start")
+            .header("X-Goog-Upload-Protocol", "resumable")
+            .header("X-Goog-Upload-File-Name", file_name)
+            .header("X-Goog-Upload-Header-Content-Length", bytes.len().to_string())
+            .header("X-Goog-Upload-Header-Content-Type", "image/jpeg")
+            .send()?
+            .error_for_status()?;
+
+        let upload_url = init_resp
+            .headers()
+            .get("x-goog-upload-url")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| anyhow!("Google Photos upload did not return x-goog-upload-url"))?
+            .to_string();
+
+        // 2. Upload JPEG bytes & finalize
+        let upload_token = self
+            .http
+            .put(&upload_url)
+            .header(USER_AGENT, BROWSER_UA)
+            .header("X-Goog-Upload-Command", "upload, finalize")
+            .header("X-Goog-Upload-Offset", "0")
+            .body(bytes)
+            .send()?
+            .error_for_status()?
+            .text()?;
+
+        // 3. Commit uploaded blob into Google Photos library (mdpdU)
+        let commit_req = serde_json::json!([[[upload_token, file_name, 1, 1]]]);
+        let commit_res = self.rpc("mdpdU", &commit_req)?;
+        let new_media_key = commit_res
+            .get(0)
+            .and_then(|v| v.get(0))
+            .and_then(|v| v.get(1))
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("Could not extract uploaded media key from Google Photos"))?
+            .to_string();
+
+        // 4. Add to album (E1Cajb) and optionally remove superseded item from album (ycV3Nd)
+        if let Some(alb) = album_key {
+            let add_req = serde_json::json!([[new_media_key], alb]);
+            self.rpc("E1Cajb", &add_req)?;
+            if let Some(old_key) = replace_media_key {
+                let _ = self.rpc("ycV3Nd", &serde_json::json!([[old_key], alb]));
+            }
+        }
+        Ok(new_media_key)
+    }
+
     pub fn fetch_album_photos(
         &self,
         album: &GPhotosAlbum,

@@ -9,17 +9,19 @@ use atelje_core::{
     GPhotosAlbum, GPhotosClient, GpuInfo, HotkeyMap, HotkeyPreset, IssueKind, M3Scheme, MaskData,
     PhotoDecision, PhotoItem, PhotoStack, SourceKind, SubfolderEntry, ThemeMode, VramProfile,
     WindowControlsMode, analyze_thumbnail, apply_cull_to_trash, build_stacks, detect_adb_devices,
-    erase_masked_object, extract_loupe_crop, extract_seed_rgb, inspect_thumbnail, load_album_cache,
-    render_edited, rgba_to_bgra, sample_average_color, save_album_cache, save_album_state,
-    scan_folder, scan_subfolders, segment_at_point, sync_adb_album,
+    erase_masked_object, extract_seed_rgb, inspect_thumbnail, load_album_cache, render_edited,
+    rgba_to_bgra, sample_average_color, save_album_cache, save_album_state,
+    save_jpeg_preserving_metadata, scan_folder, scan_subfolders, segment_at_point, sync_adb_album,
 };
 use gpui::{
-    Context, FocusHandle, Focusable, KeyDownEvent, KeyUpEvent, RenderImage, ScrollHandle, Window,
+    Context, FocusHandle, Focusable, KeyDownEvent, KeyUpEvent, RenderImage, ScrollDelta,
+    ScrollEvent, ScrollHandle, Window, point, px,
 };
 use image::{Frame, RgbaImage};
 use serde::Serialize;
 use smallvec::smallvec;
 
+use crate::smooth_scroll::SmoothWheel;
 use crate::theme::Theme;
 
 #[derive(Debug, Clone)]
@@ -118,14 +120,12 @@ pub enum UndoAction {
 }
 
 pub enum BgEvent {
-    AlbumSkeletonReady {
+    StreamStacksUpdated {
         folder: PathBuf,
         display_name: String,
         source_kind: SourceKind,
         photos: Vec<PhotoItem>,
         stacks: Vec<PhotoStack>,
-    },
-    ThumbsBatchReady {
         thumbs: Vec<(usize, Arc<RenderImage>)>,
         loaded: usize,
         total: usize,
@@ -168,19 +168,21 @@ pub enum BgEvent {
         generation: u64,
         preview_bgra: Arc<RenderImage>,
     },
-    LoupesReady {
-        best_idx: usize,
-        comp_idx: usize,
-        best_crop: Arc<RenderImage>,
-        comp_crop: Arc<RenderImage>,
-        hero_img: Arc<RenderImage>,
+    CullFrameReady {
+        stack_id: usize,
+        photo_idx: usize,
+        img: Arc<RenderImage>,
         elapsed_ms: u128,
     },
     EraseFinished {
         photo_idx: usize,
         result: Result<PathBuf, String>,
     },
-    ExportFinished(Result<PathBuf, String>),
+    SaveFinished {
+        photo_idx: usize,
+        saved_recipe: EditRecipe,
+        result: Result<String, String>,
+    },
     AdbDevicesReady(Vec<AdbDevice>),
     Toast(String),
 }
@@ -208,6 +210,10 @@ pub struct AteljeApp {
     thumbs_order: VecDeque<usize>,
     pending_thumb_decodes: HashSet<usize>,
     pub gallery_scroll: ScrollHandle,
+    pub gallery_wheel: SmoothWheel,
+    gallery_wheel_needs_sync: bool,
+    gallery_frame_pending: bool,
+    pub gallery_max_scroll: f64,
     pub loading_library: bool,
     pub loading_status: String,
     pub stream_loaded: usize,
@@ -217,33 +223,41 @@ pub struct AteljeApp {
     pub gphotos_client: Option<Arc<GPhotosClient>>,
     pub gphotos_albums: Vec<GPhotosAlbum>,
     pub gphotos_covers: HashMap<String, Arc<RenderImage>>,
+    pub current_gphotos_album_key: Option<String>,
     pub gphotos_connect_ms: u128,
     pub gphotos_connecting: bool,
     pub gphotos_error: Option<String>,
     pending_gphotos_auto: Option<StartupAction>,
     bench_out: Option<PathBuf>,
 
-    // Gallery hover skimming (stack_id -> active frame index inside stack)
+    // Gallery burst skimming (stack_id -> active frame index inside stack, ONLY via horizontal / Shift+scroll!)
     pub hovered_stack: Option<usize>,
     pub skim_frame: HashMap<usize, usize>,
 
-    // Culling Table state
+    // Equal-size synchronized Burst Compare state
     pub active_stack_idx: usize,
-    pub active_frame_pos: usize,
-    pub loupe_focus: (f32, f32),
-    pub loupe_zoom: f32,
-    pub dragging_reticle: bool,
-    pub cull_hero_img: Option<Arc<RenderImage>>,
-    pub cull_best_loupe: Option<Arc<RenderImage>>,
-    pub cull_comp_loupe: Option<Arc<RenderImage>>,
+    pub cull_pane_count: usize,
+    pub cull_slots: Vec<usize>,
+    pub cull_focused_slot: usize,
+    pub cull_zoom: f32,
+    pub cull_pan: (f32, f32),
+    pub dragging_cull_pan: bool,
+    pub cull_pan_last: (f32, f32),
+    pub cull_full_imgs: HashMap<usize, Arc<RenderImage>>,
+    cull_loading_ids: HashSet<usize>,
     pub full_cache: HashMap<usize, Arc<RgbaImage>>,
     full_cache_order: VecDeque<usize>,
 
     // Darkroom state
     pub darkroom_photo_idx: Option<usize>,
     pub darkroom_tab: DarkroomTab,
+    pub darkroom_thumb_fallback: Option<Arc<RenderImage>>,
     pub darkroom_original: Option<Arc<RenderImage>>,
     pub darkroom_edited: Option<Arc<RenderImage>>,
+    pub darkroom_hires_loaded: bool,
+    pub darkroom_fade_start: Option<Instant>,
+    pub darkroom_fade_alpha: f32,
+    darkroom_fade_pending: bool,
     pub darkroom_generation: u64,
     pub mask_silhouette: Option<Arc<RenderImage>>,
     pub mask_tool_active: bool,
@@ -256,6 +270,9 @@ pub struct AteljeApp {
     pub pan_last_pos: (f32, f32),
     pub erase_menu_open: bool,
     pub erase_busy: bool,
+    pub save_menu_open: bool,
+    pub save_busy: bool,
+    pub saved_recipes: HashMap<usize, EditRecipe>,
     pub split_compare: bool,
     pub split_pos: f32,
     pub dragging_split: bool,
@@ -268,6 +285,7 @@ pub struct AteljeApp {
     pub adb_devices: Vec<AdbDevice>,
 
     pub undo_stack: Vec<UndoAction>,
+    pub redo_stack: Vec<UndoAction>,
     pub toast: Option<Toast>,
     pub focus_handle: FocusHandle,
 
@@ -348,6 +366,10 @@ impl AteljeApp {
             thumbs_order: VecDeque::new(),
             pending_thumb_decodes: HashSet::new(),
             gallery_scroll: ScrollHandle::new(),
+            gallery_wheel: SmoothWheel::default(),
+            gallery_wheel_needs_sync: true,
+            gallery_frame_pending: false,
+            gallery_max_scroll: 0.0,
             loading_library: false,
             loading_status: "Grouping bursts & inspecting photos…".into(),
             stream_loaded: 0,
@@ -355,6 +377,7 @@ impl AteljeApp {
             gphotos_client: None,
             gphotos_albums: Vec::new(),
             gphotos_covers: HashMap::new(),
+            current_gphotos_album_key: None,
             gphotos_connect_ms: 0,
             gphotos_connecting: false,
             gphotos_error: None,
@@ -363,19 +386,26 @@ impl AteljeApp {
             hovered_stack: None,
             skim_frame: HashMap::new(),
             active_stack_idx: 0,
-            active_frame_pos: 0,
-            loupe_focus: (0.5, 0.3),
-            loupe_zoom: 2.0,
-            dragging_reticle: false,
-            cull_hero_img: None,
-            cull_best_loupe: None,
-            cull_comp_loupe: None,
+            cull_pane_count: 2,
+            cull_slots: Vec::new(),
+            cull_focused_slot: 0,
+            cull_zoom: 1.0,
+            cull_pan: (0.0, 0.0),
+            dragging_cull_pan: false,
+            cull_pan_last: (0.0, 0.0),
+            cull_full_imgs: HashMap::new(),
+            cull_loading_ids: HashSet::new(),
             full_cache: HashMap::new(),
             full_cache_order: VecDeque::new(),
             darkroom_photo_idx: None,
             darkroom_tab: DarkroomTab::Tone,
+            darkroom_thumb_fallback: None,
             darkroom_original: None,
             darkroom_edited: None,
+            darkroom_hires_loaded: false,
+            darkroom_fade_start: None,
+            darkroom_fade_alpha: 1.0,
+            darkroom_fade_pending: false,
             darkroom_generation: 0,
             mask_silhouette: None,
             mask_tool_active: false,
@@ -388,6 +418,9 @@ impl AteljeApp {
             pan_last_pos: (0.0, 0.0),
             erase_menu_open: false,
             erase_busy: false,
+            save_menu_open: false,
+            save_busy: false,
+            saved_recipes: HashMap::new(),
             split_compare: false,
             split_pos: 0.5,
             dragging_split: false,
@@ -397,6 +430,7 @@ impl AteljeApp {
             settings_open: false,
             adb_devices: Vec::new(),
             undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             toast: None,
             focus_handle,
             tx,
@@ -552,14 +586,81 @@ impl AteljeApp {
         self.stream_loaded = 0;
         self.stream_total = album.item_count;
         self.source_kind = SourceKind::GooglePhotos;
+        self.current_gphotos_album_key = Some(album.media_key.clone());
         self.album_name = album.title.clone();
         self.view = ViewMode::Gallery;
+        self.gallery_wheel.reset(0.0);
+        self.gallery_scroll.set_offset(point(px(0.), px(0.)));
         let tx = self.tx.clone();
         let sim_thresh = self.config.similarity_threshold;
         let connect_ms = self.gphotos_connect_ms;
         std::thread::spawn(move || {
             spawn_gphotos_load(client, album, sim_thresh, connect_ms, tx);
         });
+        cx.notify();
+    }
+
+    pub fn handle_gallery_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_open || self.source_menu_open || self.save_menu_open {
+            return;
+        }
+        let position = -f32::from(self.gallery_scroll.offset().y) as f64;
+        let ScrollDelta::Lines(lines) = event.delta else {
+            self.gallery_wheel.reset(position);
+            self.gallery_wheel_needs_sync = true;
+            return;
+        };
+        if lines.y == 0.0 || event.modifiers.control || event.modifiers.shift {
+            return;
+        }
+        cx.stop_propagation();
+        if self.gallery_wheel_needs_sync {
+            self.gallery_wheel.reset(position);
+            self.gallery_wheel_needs_sync = false;
+        }
+        self.gallery_wheel.push(
+            -lines.y as f64 * 115.0,
+            Instant::now(),
+            self.gallery_max_scroll,
+        );
+        self.schedule_gallery_scroll(window, cx);
+    }
+
+    fn schedule_gallery_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.gallery_wheel.active() || self.gallery_frame_pending {
+            return;
+        }
+        self.gallery_frame_pending = true;
+        cx.on_next_frame(window, |this, window, cx| {
+            this.gallery_frame_pending = false;
+            if !this.gallery_wheel.active() {
+                return;
+            }
+            let pos = this.gallery_wheel.sample(Instant::now());
+            let snapped = -window.pixel_snap(px(pos as f32));
+            this.gallery_scroll.set_offset(point(px(0.), snapped));
+            cx.notify();
+            this.schedule_gallery_scroll(window, cx);
+        });
+    }
+
+    pub fn skim_stack_by(&mut self, stack_idx: usize, delta: isize, cx: &mut Context<Self>) {
+        let Some(stack) = self.stacks.get(stack_idx) else {
+            return;
+        };
+        let len = stack.len();
+        if len <= 1 {
+            return;
+        }
+        self.ensure_stack_thumbs_loaded(stack_idx);
+        let cur = self.skim_frame.get(&stack_idx).copied().unwrap_or(0) as isize;
+        let next = (cur + delta).rem_euclid(len as isize) as usize;
+        self.skim_frame.insert(stack_idx, next);
         cx.notify();
     }
 
@@ -652,6 +753,9 @@ impl AteljeApp {
             .unwrap_or("Album")
             .to_string();
         self.source_kind = source_kind;
+        self.current_gphotos_album_key = None;
+        self.gallery_wheel.reset(0.0);
+        self.gallery_scroll.set_offset(point(px(0.), px(0.)));
         self.config.record_recent_folder(folder.clone());
         let _ = self.config.save(&self.config_path);
 
@@ -674,40 +778,27 @@ impl AteljeApp {
         while let Ok(ev) = self.rx.try_recv() {
             changed = true;
             match ev {
-                BgEvent::AlbumSkeletonReady {
+                BgEvent::StreamStacksUpdated {
                     folder,
                     display_name,
                     source_kind,
                     photos,
                     stacks,
-                } => {
-                    self.current_folder = Some(folder);
-                    self.source_kind = source_kind;
-                    self.album_name = display_name;
-                    self.stream_total = photos.len();
-                    self.stream_loaded = 0;
-                    self.photos = photos;
-                    self.stacks = stacks;
-                    self.thumbs.clear();
-                    self.thumbs_order.clear();
-                    self.pending_thumb_decodes.clear();
-                    self.full_cache.clear();
-                    self.full_cache_order.clear();
-                    self.skim_frame.clear();
-                    self.active_stack_idx = 0;
-                    self.active_frame_pos = 0;
-                    self.loading_library = false;
-                }
-                BgEvent::ThumbsBatchReady {
                     thumbs,
                     loaded,
                     total,
                 } => {
+                    self.current_folder = Some(folder);
+                    self.source_kind = source_kind;
+                    self.album_name = display_name;
+                    self.photos = photos;
+                    self.stacks = stacks;
                     for (idx, img) in thumbs {
                         self.insert_thumb_bounded(idx, img);
                     }
                     self.stream_loaded = loaded;
                     self.stream_total = total;
+                    self.loading_library = false;
                 }
                 BgEvent::FolderLoaded {
                     folder,
@@ -724,6 +815,10 @@ impl AteljeApp {
                     self.current_folder = Some(folder.clone());
                     self.source_kind = source_kind;
                     self.album_name = display_name;
+                    self.saved_recipes.clear();
+                    for (idx, p) in photos.iter().enumerate() {
+                        self.saved_recipes.insert(idx, p.recipe.clone());
+                    }
                     self.photos = photos;
                     self.stacks = stacks;
                     self.subfolders = subfolders;
@@ -739,9 +834,10 @@ impl AteljeApp {
                     }
                     self.full_cache.clear();
                     self.full_cache_order.clear();
+                    self.cull_full_imgs.clear();
+                    self.cull_loading_ids.clear();
                     self.skim_frame.clear();
                     self.active_stack_idx = 0;
-                    self.active_frame_pos = 0;
                     self.loading_library = false;
                     self.stream_loaded = 0;
                     self.stream_total = 0;
@@ -749,7 +845,7 @@ impl AteljeApp {
                     self.recompute_theme();
 
                     if self.view == ViewMode::Cull && !self.stacks.is_empty() {
-                        self.refresh_cull_loupes(cx);
+                        self.open_cull_at_stack(0, cx);
                     }
 
                     if let (Some(out_path), Some(mut metrics)) = (self.bench_out.clone(), bench) {
@@ -868,6 +964,11 @@ impl AteljeApp {
                     self.full_cache.insert(photo_idx, rgba);
                     if self.darkroom_photo_idx == Some(photo_idx) {
                         self.darkroom_original = Some(preview_bgra.clone());
+                        if !self.darkroom_hires_loaded {
+                            self.darkroom_hires_loaded = true;
+                            self.darkroom_fade_start = Some(Instant::now());
+                            self.darkroom_fade_alpha = 0.0;
+                        }
                         if self.config.theme_mode.is_dynamic() {
                             self.album_seed_rgb = seed_rgb;
                             self.recompute_theme();
@@ -886,23 +987,20 @@ impl AteljeApp {
                         self.darkroom_edited = Some(preview_bgra);
                     }
                 }
-                BgEvent::LoupesReady {
-                    best_idx,
-                    comp_idx,
-                    best_crop,
-                    comp_crop,
-                    hero_img,
+                BgEvent::CullFrameReady {
+                    stack_id,
+                    photo_idx,
+                    img,
                     elapsed_ms,
                 } => {
-                    tracing::info!(best_idx, comp_idx, elapsed_ms, "Cull loupes ready");
-                    if let Some(stack) = self.stacks.get(self.active_stack_idx) {
-                        let cur_best = stack.best_idx;
-                        let cur_comp = self.cull_compare_photo_idx(stack);
-                        if cur_best == best_idx && cur_comp == comp_idx {
-                            self.cull_best_loupe = Some(best_crop);
-                            self.cull_comp_loupe = Some(comp_crop);
-                            self.cull_hero_img = Some(hero_img);
-                        }
+                    self.cull_loading_ids.remove(&photo_idx);
+                    tracing::info!(stack_id, photo_idx, elapsed_ms, "Compare frame ready");
+                    if self
+                        .stacks
+                        .get(self.active_stack_idx)
+                        .is_some_and(|s| s.id == stack_id)
+                    {
+                        self.cull_full_imgs.insert(photo_idx, img);
                     }
                 }
                 BgEvent::EraseFinished { photo_idx, result } => {
@@ -923,16 +1021,20 @@ impl AteljeApp {
                         }
                     }
                 }
-                BgEvent::ExportFinished(res) => match res {
-                    Ok(p) => self.set_toast(
-                        format!(
-                            "Exported {}",
-                            p.file_name().and_then(|s| s.to_str()).unwrap_or("photo")
-                        ),
-                        cx,
-                    ),
-                    Err(e) => self.set_toast(format!("Export failed: {e}"), cx),
-                },
+                BgEvent::SaveFinished {
+                    photo_idx,
+                    saved_recipe,
+                    result,
+                } => {
+                    self.save_busy = false;
+                    match result {
+                        Ok(msg) => {
+                            self.saved_recipes.insert(photo_idx, saved_recipe);
+                            self.set_toast(msg, cx);
+                        }
+                        Err(e) => self.set_toast(format!("Save failed: {e}"), cx),
+                    }
+                }
                 BgEvent::AdbDevicesReady(devs) => {
                     self.adb_devices = devs;
                 }
@@ -1032,16 +1134,172 @@ impl AteljeApp {
         if self.stacks.is_empty() {
             return;
         }
-        self.active_stack_idx = stack_idx.min(self.stacks.len() - 1);
-        self.ensure_stack_thumbs_loaded(self.active_stack_idx);
-        self.active_frame_pos = 0;
-        let best_idx = self.stacks[self.active_stack_idx].best_idx;
-        if let Some(p) = self.photos.get(best_idx) {
-            self.loupe_focus = p.focus_point;
+        let s_idx = stack_idx.min(self.stacks.len() - 1);
+        let stack_len = self.stacks[s_idx].len();
+        if stack_len <= 1 {
+            let photo_idx = self.stacks[s_idx].best_idx;
+            self.open_darkroom(photo_idx, cx);
+            return;
         }
+
+        self.active_stack_idx = s_idx;
+        self.ensure_stack_thumbs_loaded(s_idx);
+        self.cull_full_imgs.clear();
+        self.cull_loading_ids.clear();
+        self.cull_zoom = 1.0;
+        self.cull_pan = (0.0, 0.0);
+        self.dragging_cull_pan = false;
+        self.cull_pane_count = if stack_len >= 3 { 3 } else { 2 };
+        self.cull_slots = self.stacks[s_idx]
+            .photo_indices
+            .iter()
+            .take(self.cull_pane_count)
+            .copied()
+            .collect();
+        self.cull_focused_slot = 0;
         self.view = ViewMode::Cull;
-        self.refresh_cull_loupes(cx);
+        self.ensure_cull_slots_hires();
         cx.notify();
+    }
+
+    pub fn set_cull_pane_count(&mut self, count: usize, cx: &mut Context<Self>) {
+        let Some(stack) = self.stacks.get(self.active_stack_idx) else {
+            return;
+        };
+        let max_panes = stack.len().clamp(2, 3);
+        let target = count.clamp(2, max_panes);
+        self.cull_pane_count = target;
+        while self.cull_slots.len() > target {
+            self.cull_slots.pop();
+        }
+        for &pid in &stack.photo_indices {
+            if self.cull_slots.len() >= target {
+                break;
+            }
+            if !self.cull_slots.contains(&pid) {
+                self.cull_slots.push(pid);
+            }
+        }
+        self.cull_focused_slot = self.cull_focused_slot.min(self.cull_slots.len().saturating_sub(1));
+        self.ensure_cull_slots_hires();
+        cx.notify();
+    }
+
+    pub fn select_cull_filmstrip_photo(&mut self, photo_idx: usize, cx: &mut Context<Self>) {
+        if let Some(pos) = self.cull_slots.iter().position(|&id| id == photo_idx) {
+            self.cull_focused_slot = pos;
+        } else if !self.cull_slots.is_empty() {
+            let slot = self.cull_focused_slot.min(self.cull_slots.len() - 1);
+            self.cull_slots[slot] = photo_idx;
+            self.ensure_cull_slots_hires();
+        }
+        cx.notify();
+    }
+
+    pub fn adjust_cull_zoom(&mut self, factor: f32, cx: &mut Context<Self>) {
+        let next = (self.cull_zoom * factor).clamp(1.0, 6.0);
+        self.cull_zoom = if next < 1.03 { 1.0 } else { (next * 20.0).round() / 20.0 };
+        if self.cull_zoom <= 1.01 {
+            self.cull_pan = (0.0, 0.0);
+        }
+        cx.notify();
+    }
+
+    pub fn reset_cull_view(&mut self, cx: &mut Context<Self>) {
+        self.cull_zoom = 1.0;
+        self.cull_pan = (0.0, 0.0);
+        cx.notify();
+    }
+
+    pub fn pan_cull_by(&mut self, dx: f32, dy: f32, max_x: f32, max_y: f32, cx: &mut Context<Self>) {
+        if self.cull_zoom <= 1.01 {
+            self.cull_pan = (0.0, 0.0);
+            return;
+        }
+        self.cull_pan = (
+            (self.cull_pan.0 + dx).clamp(-max_x.max(0.0), max_x.max(0.0)),
+            (self.cull_pan.1 + dy).clamp(-max_y.max(0.0), max_y.max(0.0)),
+        );
+        cx.notify();
+    }
+
+    pub fn keep_best_drop_rest(&mut self, cx: &mut Context<Self>) {
+        let Some(stack) = self.stacks.get(self.active_stack_idx).cloned() else {
+            return;
+        };
+        for &pid in &stack.photo_indices {
+            if let Some(p) = self.photos.get_mut(pid) {
+                let prev = p.decision;
+                let target = if pid == stack.best_idx {
+                    PhotoDecision::Kept
+                } else {
+                    PhotoDecision::Dropped
+                };
+                if prev != target {
+                    p.decision = target;
+                    self.undo_stack.push(UndoAction::Decision { photo_idx: pid, prev });
+                }
+            }
+        }
+        self.redo_stack.clear();
+        if let Some(folder) = &self.current_folder {
+            let _ = save_album_state(folder, &self.photos);
+        }
+        self.set_toast("Kept sharpest #1, dropped duplicates", cx);
+    }
+
+    fn ensure_cull_slots_hires(&mut self) {
+        let Some(stack) = self.stacks.get(self.active_stack_idx) else {
+            return;
+        };
+        let stack_id = stack.id;
+        let to_load: Vec<(usize, PhotoItem)> = self
+            .cull_slots
+            .iter()
+            .copied()
+            .filter(|id| !self.cull_full_imgs.contains_key(id) && !self.cull_loading_ids.contains(id))
+            .filter_map(|id| self.photos.get(id).cloned().map(|p| (id, p)))
+            .collect();
+        if to_load.is_empty() {
+            return;
+        }
+        for &(id, _) in &to_load {
+            self.cull_loading_ids.insert(id);
+        }
+        let gp_client = self.gphotos_client.clone();
+        let album_dir = self.current_folder.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            use rayon::prelude::*;
+            to_load.par_iter().for_each(|(photo_idx, photo)| {
+                let t0 = Instant::now();
+                let path = if let (Some(client), Some(dir)) = (&gp_client, &album_dir) {
+                    client.ensure_full_res(dir, photo, 1800)
+                } else {
+                    photo.path.clone()
+                };
+                if let Ok(dyn_img) = image::open(&path) {
+                    let rgba = dyn_img.to_rgba8();
+                    let resized = if rgba.width() > 1600 || rgba.height() > 1600 {
+                        let s = 1600.0 / rgba.width().max(rgba.height()) as f32;
+                        image::imageops::resize(
+                            &rgba,
+                            (rgba.width() as f32 * s) as u32,
+                            (rgba.height() as f32 * s) as u32,
+                            image::imageops::FilterType::Triangle,
+                        )
+                    } else {
+                        rgba
+                    };
+                    let _ = tx.send(BgEvent::CullFrameReady {
+                        stack_id,
+                        photo_idx: *photo_idx,
+                        img: rgba_image_to_render_image(resized),
+                        elapsed_ms: t0.elapsed().as_millis(),
+                    });
+                }
+            });
+        });
     }
 
     pub fn open_darkroom(&mut self, photo_idx: usize, cx: &mut Context<Self>) {
@@ -1052,16 +1310,59 @@ impl AteljeApp {
         self.view = ViewMode::Darkroom;
         self.split_compare = false;
         self.erase_menu_open = false;
+        self.save_menu_open = false;
         self.darkroom_zoom = 1.0;
         self.darkroom_pan = (0.0, 0.0);
         self.dragging_pan = false;
         self.mask_tool_active = false;
         self.color_pick_cursor = None;
-        self.darkroom_original = self.thumbs.get(&photo_idx).cloned();
-        self.darkroom_edited = self.thumbs.get(&photo_idx).cloned();
+        let thumb = self.thumbs.get(&photo_idx).cloned();
+        self.darkroom_thumb_fallback = thumb.clone();
+        self.darkroom_original = thumb.clone();
+        self.darkroom_edited = thumb;
+        self.darkroom_hires_loaded = self.full_cache.contains_key(&photo_idx);
+        self.darkroom_fade_start = None;
+        self.darkroom_fade_alpha = if self.darkroom_hires_loaded { 1.0 } else { 0.0 };
         self.rebuild_mask_silhouette();
-        self.load_full_photo(photo_idx);
+        if let Some(cached_rgba) = self.full_cache.get(&photo_idx).cloned() {
+            let preview = rgba_image_to_render_image((*cached_rgba).clone());
+            self.darkroom_original = Some(preview);
+            self.schedule_darkroom_render(cx);
+        } else {
+            self.load_full_photo(photo_idx);
+        }
         cx.notify();
+    }
+
+    pub fn tick_darkroom_fade(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(start) = self.darkroom_fade_start else {
+            return;
+        };
+        let t = (start.elapsed().as_secs_f32() / 0.16).clamp(0.0, 1.0);
+        // Smooth cubic ease-out
+        self.darkroom_fade_alpha = 1.0 - (1.0 - t).powi(3);
+        if t >= 1.0 {
+            self.darkroom_fade_start = None;
+            self.darkroom_fade_alpha = 1.0;
+            return;
+        }
+        if !self.darkroom_fade_pending {
+            self.darkroom_fade_pending = true;
+            cx.on_next_frame(window, |this, _, cx| {
+                this.darkroom_fade_pending = false;
+                cx.notify();
+            });
+        }
+    }
+
+    pub fn has_unsaved_changes(&self, photo_idx: usize) -> bool {
+        let Some(photo) = self.photos.get(photo_idx) else {
+            return false;
+        };
+        match self.saved_recipes.get(&photo_idx) {
+            Some(saved) => saved != &photo.recipe,
+            None => !photo.recipe.is_identity(),
+        }
     }
 
     fn load_full_photo(&self, photo_idx: usize) {
@@ -1143,126 +1444,11 @@ impl AteljeApp {
         cx.notify();
     }
 
-    pub fn cull_active_photo_idx(&self) -> Option<usize> {
-        let stack = self.stacks.get(self.active_stack_idx)?;
-        stack
-            .photo_indices
-            .get(self.active_frame_pos)
+    pub fn cull_focused_photo_idx(&self) -> Option<usize> {
+        self.cull_slots
+            .get(self.cull_focused_slot)
+            .or_else(|| self.cull_slots.first())
             .copied()
-            .or(Some(stack.best_idx))
-    }
-
-    pub fn cull_compare_photo_idx(&self, stack: &PhotoStack) -> usize {
-        if stack.photo_indices.len() <= 1 {
-            return stack.best_idx;
-        }
-        let active = stack
-            .photo_indices
-            .get(self.active_frame_pos)
-            .copied()
-            .unwrap_or(stack.best_idx);
-        if active != stack.best_idx {
-            active
-        } else {
-            *stack.photo_indices.last().unwrap_or(&stack.best_idx)
-        }
-    }
-
-    pub fn refresh_cull_loupes(&mut self, _cx: &mut Context<Self>) {
-        let Some(stack) = self.stacks.get(self.active_stack_idx) else {
-            return;
-        };
-        let best_idx = stack.best_idx;
-        let comp_idx = self.cull_compare_photo_idx(stack);
-        let active_idx = self.cull_active_photo_idx().unwrap_or(best_idx);
-        let is_solo = stack.len() <= 1;
-        let prefetch_photo = if stack.len() > 2 {
-            let next_pos = (self.active_frame_pos + 1) % stack.len();
-            stack.photo_indices.get(next_pos).and_then(|&i| self.photos.get(i).cloned())
-        } else {
-            None
-        };
-
-        let best_photo = self.photos[best_idx].clone();
-        let comp_photo = self.photos[comp_idx].clone();
-        let active_photo = self.photos[active_idx].clone();
-        let gp_client = self.gphotos_client.clone();
-        let album_dir = self.current_folder.clone();
-        let (fx, fy) = self.loupe_focus;
-        let zoom = self.loupe_zoom;
-        let tx = self.tx.clone();
-
-        std::thread::spawn(move || {
-            let t0 = Instant::now();
-            let resolve = |photo: &PhotoItem| -> PathBuf {
-                if let (Some(client), Some(dir)) = (&gp_client, &album_dir) {
-                    client.ensure_full_res(dir, photo, 1800)
-                } else {
-                    photo.path.clone()
-                }
-            };
-            let best_path = resolve(&best_photo);
-            let comp_path = if comp_idx == best_idx {
-                best_path.clone()
-            } else {
-                resolve(&comp_photo)
-            };
-            let active_path = if active_idx == best_idx {
-                best_path.clone()
-            } else if active_idx == comp_idx {
-                comp_path.clone()
-            } else {
-                resolve(&active_photo)
-            };
-            let load_rgba = |p: &PathBuf| -> Option<RgbaImage> {
-                image::open(p).ok().map(|img| img.to_rgba8())
-            };
-            let Some(best_img) = load_rgba(&best_path) else {
-                return;
-            };
-            let comp_img = if comp_path == best_path {
-                best_img.clone()
-            } else {
-                load_rgba(&comp_path).unwrap_or_else(|| best_img.clone())
-            };
-            let active_img = if active_path == best_path {
-                best_img.clone()
-            } else if active_path == comp_path {
-                comp_img.clone()
-            } else {
-                load_rgba(&active_path).unwrap_or_else(|| best_img.clone())
-            };
-
-            let (loupe_w, loupe_h) = if is_solo { (480, 680) } else { (480, 360) };
-            let best_crop = extract_loupe_crop(&best_img, fx, fy, zoom, loupe_w, loupe_h);
-            let comp_crop = extract_loupe_crop(&comp_img, fx, fy, zoom, loupe_w, loupe_h);
-
-            let hero_resized = if active_img.width() > 1400 || active_img.height() > 1400 {
-                let s = 1400.0 / active_img.width().max(active_img.height()) as f32;
-                image::imageops::resize(
-                    &active_img,
-                    (active_img.width() as f32 * s) as u32,
-                    (active_img.height() as f32 * s) as u32,
-                    image::imageops::FilterType::Triangle,
-                )
-            } else {
-                active_img
-            };
-
-            let _ = tx.send(BgEvent::LoupesReady {
-                best_idx,
-                comp_idx,
-                best_crop: rgba_image_to_render_image(best_crop),
-                comp_crop: rgba_image_to_render_image(comp_crop),
-                hero_img: rgba_image_to_render_image(hero_resized),
-                elapsed_ms: t0.elapsed().as_millis(),
-            });
-
-            // Quietly warm next frame in the burst so stepping frames is instant
-            if let (Some(next_p), Some(client), Some(dir)) = (prefetch_photo, gp_client, album_dir) {
-                let _ = client.ensure_full_res(&dir, &next_p, 1800);
-            }
-        });
     }
 
     pub fn set_decision(&mut self, photo_idx: usize, decision: PhotoDecision, cx: &mut Context<Self>) {
@@ -1276,51 +1462,30 @@ impl AteljeApp {
             photo.decision = decision;
         }
         self.undo_stack.push(UndoAction::Decision { photo_idx, prev });
+        self.redo_stack.clear();
         if let Some(folder) = &self.current_folder {
             let _ = save_album_state(folder, &self.photos);
         }
         cx.notify();
     }
 
-    pub fn step_cull_frame(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let Some(stack) = self.stacks.get(self.active_stack_idx) else {
-            return;
-        };
-        if stack.photo_indices.is_empty() {
-            return;
-        }
-        let len = stack.photo_indices.len() as isize;
-        let next = (self.active_frame_pos as isize + delta).rem_euclid(len) as usize;
-        self.active_frame_pos = next;
-        self.refresh_cull_loupes(cx);
-        cx.notify();
-    }
-
     pub fn step_cull_stack(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.stacks.is_empty() {
+        let burst_indices: Vec<usize> = self
+            .stacks
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.is_burst())
+            .map(|(i, _)| i)
+            .collect();
+        if burst_indices.is_empty() {
             return;
         }
-        let len = self.stacks.len() as isize;
-        let next = (self.active_stack_idx as isize + delta).rem_euclid(len) as usize;
-        self.open_cull_at_stack(next, cx);
-    }
-
-    pub fn cycle_loupe_zoom(&mut self, cx: &mut Context<Self>) {
-        self.loupe_zoom = if self.loupe_zoom < 1.5 {
-            2.0
-        } else if self.loupe_zoom < 3.0 {
-            4.0
-        } else {
-            1.2
-        };
-        self.refresh_cull_loupes(cx);
-        cx.notify();
-    }
-
-    pub fn set_loupe_focus(&mut self, fx: f32, fy: f32, cx: &mut Context<Self>) {
-        self.loupe_focus = (fx.clamp(0.08, 0.92), fy.clamp(0.08, 0.92));
-        self.refresh_cull_loupes(cx);
-        cx.notify();
+        let cur_pos = burst_indices
+            .iter()
+            .position(|&i| i == self.active_stack_idx)
+            .unwrap_or(0) as isize;
+        let next_pos = (cur_pos + delta).rem_euclid(burst_indices.len() as isize) as usize;
+        self.open_cull_at_stack(burst_indices[next_pos], cx);
     }
 
     pub fn apply_cull_moves(&mut self, cx: &mut Context<Self>) {
@@ -1344,7 +1509,10 @@ impl AteljeApp {
         match action {
             UndoAction::Decision { photo_idx, prev } => {
                 if let Some(p) = self.photos.get_mut(photo_idx) {
+                    let cur = p.decision;
                     p.decision = prev;
+                    self.redo_stack
+                        .push(UndoAction::Decision { photo_idx, prev: cur });
                 }
                 if let Some(folder) = &self.current_folder {
                     let _ = save_album_state(folder, &self.photos);
@@ -1352,7 +1520,43 @@ impl AteljeApp {
             }
             UndoAction::Recipe { photo_idx, prev } => {
                 if let Some(p) = self.photos.get_mut(photo_idx) {
+                    let cur = p.recipe.clone();
                     p.recipe = prev;
+                    self.redo_stack
+                        .push(UndoAction::Recipe { photo_idx, prev: cur });
+                }
+                self.rebuild_mask_silhouette();
+                self.schedule_darkroom_render(cx);
+                if let Some(folder) = &self.current_folder {
+                    let _ = save_album_state(folder, &self.photos);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn redo(&mut self, cx: &mut Context<Self>) {
+        let Some(action) = self.redo_stack.pop() else {
+            return;
+        };
+        match action {
+            UndoAction::Decision { photo_idx, prev } => {
+                if let Some(p) = self.photos.get_mut(photo_idx) {
+                    let cur = p.decision;
+                    p.decision = prev;
+                    self.undo_stack
+                        .push(UndoAction::Decision { photo_idx, prev: cur });
+                }
+                if let Some(folder) = &self.current_folder {
+                    let _ = save_album_state(folder, &self.photos);
+                }
+            }
+            UndoAction::Recipe { photo_idx, prev } => {
+                if let Some(p) = self.photos.get_mut(photo_idx) {
+                    let cur = p.recipe.clone();
+                    p.recipe = prev;
+                    self.undo_stack
+                        .push(UndoAction::Recipe { photo_idx, prev: cur });
                 }
                 self.rebuild_mask_silhouette();
                 self.schedule_darkroom_render(cx);
@@ -1370,7 +1574,25 @@ impl AteljeApp {
                 photo_idx,
                 prev: p.recipe.clone(),
             });
+            self.redo_stack.clear();
         }
+    }
+
+    pub fn reset_all_edits(&mut self, cx: &mut Context<Self>) {
+        let Some(idx) = self.darkroom_photo_idx else {
+            return;
+        };
+        if self.photos[idx].recipe.is_identity() && self.photos[idx].recipe.active_mask.is_none() {
+            return;
+        }
+        self.push_recipe_undo(idx);
+        self.photos[idx].recipe = EditRecipe::default();
+        self.mask_silhouette = None;
+        self.mask_tool_active = false;
+        if let Some(folder) = &self.current_folder {
+            let _ = save_album_state(folder, &self.photos);
+        }
+        self.schedule_darkroom_render(cx);
     }
 
     pub fn set_fader_normalized(&mut self, kind: FaderKind, norm: f32, record_undo: bool, cx: &mut Context<Self>) {
@@ -1466,6 +1688,25 @@ impl AteljeApp {
         cx.notify();
     }
 
+    pub fn is_issue_applied(&self, photo_idx: usize, issue_idx: usize) -> bool {
+        let Some(photo) = self.photos.get(photo_idx) else {
+            return false;
+        };
+        let Some(issue) = photo.issues.get(issue_idx) else {
+            return false;
+        };
+        let r = &photo.recipe;
+        match issue.kind {
+            IssueKind::Straighten { angle_deg } => (r.crop_doc.rotation_deg - angle_deg).abs() < 0.2,
+            IssueKind::LiftShadows { .. } => r.tone.shadows > 5.0,
+            IssueKind::RecoverHighlights { .. } => r.tone.highlights < -5.0,
+            IssueKind::Dehaze { .. } => r.tone.dehaze > 5.0,
+            IssueKind::Denoise { .. } => r.tone.denoise > 5.0,
+            IssueKind::DocumentScan => r.crop_doc.doc_scan != DocScanMode::Off,
+            IssueKind::SoftFocus => r.tone.detail > 5.0,
+        }
+    }
+
     pub fn apply_issue_fix(&mut self, issue_idx: usize, cx: &mut Context<Self>) {
         let Some(photo_idx) = self.darkroom_photo_idx else {
             return;
@@ -1473,16 +1714,35 @@ impl AteljeApp {
         let Some(issue) = self.photos[photo_idx].issues.get(issue_idx).cloned() else {
             return;
         };
+        let already = self.is_issue_applied(photo_idx, issue_idx);
         self.push_recipe_undo(photo_idx);
         let recipe = &mut self.photos[photo_idx].recipe;
         match issue.kind {
-            IssueKind::Straighten { angle_deg } => recipe.crop_doc.rotation_deg = angle_deg,
-            IssueKind::LiftShadows { strength } => recipe.tone.shadows = strength,
-            IssueKind::RecoverHighlights { strength } => recipe.tone.highlights = -strength,
-            IssueKind::Dehaze { strength } => recipe.tone.dehaze = strength,
-            IssueKind::Denoise { strength } => recipe.tone.denoise = strength,
-            IssueKind::DocumentScan => recipe.crop_doc.doc_scan = DocScanMode::Color,
-            IssueKind::SoftFocus => recipe.tone.detail = 32.0,
+            IssueKind::Straighten { angle_deg } => {
+                recipe.crop_doc.rotation_deg = if already { 0.0 } else { angle_deg };
+            }
+            IssueKind::LiftShadows { strength } => {
+                recipe.tone.shadows = if already { 0.0 } else { strength };
+            }
+            IssueKind::RecoverHighlights { strength } => {
+                recipe.tone.highlights = if already { 0.0 } else { -strength };
+            }
+            IssueKind::Dehaze { strength } => {
+                recipe.tone.dehaze = if already { 0.0 } else { strength };
+            }
+            IssueKind::Denoise { strength } => {
+                recipe.tone.denoise = if already { 0.0 } else { strength };
+            }
+            IssueKind::DocumentScan => {
+                recipe.crop_doc.doc_scan = if already {
+                    DocScanMode::Off
+                } else {
+                    DocScanMode::Color
+                };
+            }
+            IssueKind::SoftFocus => {
+                recipe.tone.detail = if already { 0.0 } else { 32.0 };
+            }
         }
         if let Some(folder) = &self.current_folder {
             let _ = save_album_state(folder, &self.photos);
@@ -1647,22 +1907,50 @@ impl AteljeApp {
         self.set_toast("Applied masked detail unblur", cx);
     }
 
-    pub fn export_darkroom_photo(&mut self, cx: &mut Context<Self>) {
+    pub fn save_darkroom_photo(&mut self, save_copy: bool, cx: &mut Context<Self>) {
         let Some(photo_idx) = self.darkroom_photo_idx else {
             return;
         };
+        if self.save_busy {
+            return;
+        }
+        self.save_menu_open = false;
+        self.save_busy = true;
         let photo = self.photos[photo_idx].clone();
+        let saved_recipe = photo.recipe.clone();
+        let is_cloud = self.source_kind == SourceKind::GooglePhotos;
+        let gp_client = self.gphotos_client.clone();
+        let album_dir = self.current_folder.clone();
+        let album_key = self.current_gphotos_album_key.clone();
         let tx = self.tx.clone();
-        self.set_toast("Exporting full-resolution photo…", cx);
+        self.set_toast(
+            if is_cloud {
+                if save_copy {
+                    "Saving copy to Google Photos…"
+                } else {
+                    "Updating photo in Google Photos…"
+                }
+            } else if save_copy {
+                "Saving copy with metadata…"
+            } else {
+                "Saving photo with metadata…"
+            },
+            cx,
+        );
 
         std::thread::spawn(move || {
-            let result = (|| -> anyhow::Result<PathBuf> {
-                let src_path = photo
-                    .recipe
-                    .erased_override
-                    .clone()
-                    .unwrap_or_else(|| photo.path.clone());
-                let full = image::open(&src_path)?.to_rgba8();
+            let result = (|| -> anyhow::Result<String> {
+                let orig_path = if let Some(override_p) = photo.recipe.erased_override.clone() {
+                    override_p
+                } else if is_cloud
+                    && let (Some(client), Some(dir)) = (&gp_client, &album_dir)
+                {
+                    client.ensure_original_res(dir, &photo)
+                } else {
+                    photo.path.clone()
+                };
+
+                let full = image::open(&orig_path)?.to_rgba8();
                 let overlay = photo
                     .recipe
                     .double_exp
@@ -1671,24 +1959,77 @@ impl AteljeApp {
                     .and_then(|p| image::open(p).ok())
                     .map(|i| i.to_rgba8());
                 let rendered = render_edited(&full, &photo.recipe, overlay.as_ref(), None);
-                let parent = photo
-                    .path
-                    .parent()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(Config::data_dir);
+
                 let stem = photo
                     .path
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("photo");
-                let out_path = parent.join(format!("{stem}_atelje.jpg"));
-                image::DynamicImage::ImageRgba8(rendered)
-                    .to_rgb8()
-                    .save(&out_path)?;
-                Ok(out_path)
+
+                if is_cloud {
+                    let tmp_path = std::env::temp_dir().join(format!(
+                        "{stem}{}.jpg",
+                        if save_copy { "_copy" } else { "" }
+                    ));
+                    save_jpeg_preserving_metadata(&rendered, &orig_path, &tmp_path, 94)?;
+                    if let Some(client) = &gp_client {
+                        let replace_key = if save_copy { None } else { Some(stem) };
+                        match client.upload_photo_to_album(
+                            &tmp_path,
+                            album_key.as_deref(),
+                            replace_key,
+                        ) {
+                            Ok(_) => {
+                                let _ = std::fs::remove_file(&tmp_path);
+                                return Ok(if save_copy {
+                                    "Saved copy to Google Photos".into()
+                                } else {
+                                    "Replaced in Google Photos (EXIF kept)".into()
+                                });
+                            }
+                            Err(_) => {
+                                // Safe fallback: never lose user's edited file
+                                let fallback_dir = dirs::picture_dir()
+                                    .unwrap_or_else(Config::data_dir)
+                                    .join("Atelje Exports");
+                                let _ = std::fs::create_dir_all(&fallback_dir);
+                                let dst = fallback_dir.join(format!("{stem}_edited.jpg"));
+                                save_jpeg_preserving_metadata(&rendered, &orig_path, &dst, 94)?;
+                                let _ = std::fs::remove_file(&tmp_path);
+                                return Ok(format!(
+                                    "Saved to Atelje Exports/{stem}_edited.jpg (EXIF kept)"
+                                ));
+                            }
+                        }
+                    }
+                    let _ = std::fs::remove_file(&tmp_path);
+                    anyhow::bail!("Not connected to Google Photos");
+                } else {
+                    let parent = photo
+                        .path
+                        .parent()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(Config::data_dir);
+                    let out_path = if save_copy {
+                        parent.join(format!("{stem}_copy.jpg"))
+                    } else {
+                        photo.path.clone()
+                    };
+                    save_jpeg_preserving_metadata(&rendered, &orig_path, &out_path, 94)?;
+                    let name = out_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("photo.jpg");
+                    Ok(format!("Saved {name} (EXIF & timestamp kept)"))
+                }
             })()
             .map_err(|e| e.to_string());
-            let _ = tx.send(BgEvent::ExportFinished(result));
+
+            let _ = tx.send(BgEvent::SaveFinished {
+                photo_idx,
+                saved_recipe,
+                result,
+            });
         });
     }
 
@@ -1721,10 +2062,12 @@ impl AteljeApp {
     pub fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let ctrl = event.keystroke.modifiers.control;
+        let shift = event.keystroke.modifiers.shift;
 
         if ctrl && key == "," {
             self.settings_open = !self.settings_open;
             self.source_menu_open = false;
+            self.save_menu_open = false;
             cx.notify();
             return;
         }
@@ -1733,6 +2076,8 @@ impl AteljeApp {
                 self.settings_open = false;
             } else if self.source_menu_open {
                 self.source_menu_open = false;
+            } else if self.save_menu_open {
+                self.save_menu_open = false;
             } else if self.split_compare {
                 self.split_compare = false;
             } else if matches!(self.view, ViewMode::Darkroom | ViewMode::Cull) {
@@ -1742,7 +2087,24 @@ impl AteljeApp {
             return;
         }
 
-        if self.settings_open {
+        if self.settings_open || self.source_menu_open {
+            return;
+        }
+
+        if ctrl && key == "z" {
+            if shift {
+                self.redo(cx);
+            } else {
+                self.undo(cx);
+            }
+            return;
+        }
+        if ctrl && key == "y" {
+            self.redo(cx);
+            return;
+        }
+        if ctrl && key == "s" && self.view == ViewMode::Darkroom {
+            self.save_darkroom_photo(shift, cx);
             return;
         }
 
@@ -1757,28 +2119,48 @@ impl AteljeApp {
             }
             ViewMode::Cull => {
                 let hk = self.config.hotkeys.clone();
-                if key == hk.prev_frame || key == "left" {
-                    self.step_cull_frame(-1, cx);
+                if key == "1" {
+                    self.cull_focused_slot = 0;
+                    cx.notify();
+                } else if key == "2" && self.cull_slots.len() > 1 {
+                    self.cull_focused_slot = 1;
+                    cx.notify();
+                } else if key == "3" && self.cull_slots.len() > 2 {
+                    self.cull_focused_slot = 2;
+                    cx.notify();
+                } else if key == hk.prev_frame || key == "left" {
+                    if !self.cull_slots.is_empty() {
+                        self.cull_focused_slot =
+                            (self.cull_focused_slot + self.cull_slots.len() - 1) % self.cull_slots.len();
+                        cx.notify();
+                    }
                 } else if key == hk.next_frame || key == "right" {
-                    self.step_cull_frame(1, cx);
+                    if !self.cull_slots.is_empty() {
+                        self.cull_focused_slot = (self.cull_focused_slot + 1) % self.cull_slots.len();
+                        cx.notify();
+                    }
                 } else if key == hk.keep || key == "up" {
-                    if let Some(idx) = self.cull_active_photo_idx() {
+                    if let Some(idx) = self.cull_focused_photo_idx() {
                         self.set_decision(idx, PhotoDecision::Kept, cx);
                     }
                 } else if key == hk.drop || key == "down" || key == "delete" {
-                    if let Some(idx) = self.cull_active_photo_idx() {
+                    if let Some(idx) = self.cull_focused_photo_idx() {
                         self.set_decision(idx, PhotoDecision::Dropped, cx);
                     }
                 } else if key == hk.edit || key == "enter" {
-                    if let Some(idx) = self.cull_active_photo_idx() {
+                    if let Some(idx) = self.cull_focused_photo_idx() {
                         self.open_darkroom(idx, cx);
                     }
                 } else if key == hk.next_stack || key == "space" {
                     self.step_cull_stack(1, cx);
-                } else if key == hk.undo || (ctrl && key == "z") {
+                } else if key == hk.undo {
                     self.undo(cx);
-                } else if key == "c" {
-                    self.cycle_loupe_zoom(cx);
+                } else if key == "=" || key == "+" {
+                    self.adjust_cull_zoom(1.25, cx);
+                } else if key == "-" {
+                    self.adjust_cull_zoom(0.8, cx);
+                } else if key == "0" {
+                    self.reset_cull_view(cx);
                 }
             }
             ViewMode::Darkroom => {
@@ -1790,8 +2172,6 @@ impl AteljeApp {
                 } else if key == "tab" {
                     self.panel_hidden = !self.panel_hidden;
                     cx.notify();
-                } else if key == "z" && ctrl {
-                    self.undo(cx);
                 } else if key == "=" || key == "+" {
                     self.adjust_darkroom_zoom(1.25, cx);
                 } else if key == "-" {
@@ -2125,7 +2505,9 @@ fn spawn_gphotos_load(
         }
     }
 
-    // Cold / Progressive Streaming Path
+    // Cold / Incremental Chronological Burst Streaming Path:
+    // Photos are sorted chronologically, so clustering each wave's downloaded prefix immediately
+    // produces stable burst stacks from Wave 1 with ZERO jarring end-of-load collapse!
     let t_list = Instant::now();
     let all_items = match client.list_album_items(&album.media_key) {
         Ok(v) => v,
@@ -2139,23 +2521,6 @@ fn spawn_gphotos_load(
     let mut photos = GPhotosClient::build_photos_from_items(&album_dir, &all_items);
     let video_skipped = total_items.saturating_sub(photos.len());
 
-    // Immediately show aspect-exact M3E skeletons so the gallery layout is visible before downloads start!
-    let skeleton_stacks: Vec<PhotoStack> = (0..photos.len())
-        .map(|i| PhotoStack {
-            id: i,
-            photo_indices: vec![i],
-            best_idx: i,
-        })
-        .collect();
-    let _ = tx.send(BgEvent::AlbumSkeletonReady {
-        folder: album_dir.clone(),
-        display_name: album.title.clone(),
-        source_kind: SourceKind::GooglePhotos,
-        photos: photos.clone(),
-        stacks: skeleton_stacks,
-    });
-
-    // Stream in priority waves: wave 1 = first 36 photos (instant first screen!), then waves of 96
     let mut descriptors = vec![[0.0f32; DESCRIPTOR_DIM]; photos.len()];
     let mut analysis_map: HashMap<String, CachedPhotoMeta> = HashMap::with_capacity(photos.len());
     let mut seed_rgb = 0xF2C682u32;
@@ -2170,7 +2535,7 @@ fn spawn_gphotos_load(
     let mut pos = 0usize;
     let mut wave = 0usize;
     while pos < photos.len() {
-        let wave_size = if wave == 0 { 36 } else { 96 };
+        let wave_size = if wave == 0 { 48 } else { 96 };
         let end = (pos + wave_size).min(photos.len());
         let indices: Vec<usize> = (pos..end).collect();
         pos = end;
@@ -2234,11 +2599,25 @@ fn spawn_gphotos_load(
         if wave == 0 {
             first_screen_ms = connect_ms + t_total.elapsed().as_millis();
         }
-        let _ = tx.send(BgEvent::ThumbsBatchReady {
-            thumbs: batch_renders,
-            loaded: end,
-            total: photos.len(),
-        });
+        // Incrementally cluster the downloaded chronological prefix so duplicates are grouped live!
+        if end < photos.len() {
+            let mut prefix_photos = photos[..end].to_vec();
+            let prefix_stacks = build_stacks(
+                &mut prefix_photos,
+                &descriptors[..end],
+                similarity_threshold,
+            );
+            let _ = tx.send(BgEvent::StreamStacksUpdated {
+                folder: album_dir.clone(),
+                display_name: album.title.clone(),
+                source_kind: SourceKind::GooglePhotos,
+                photos: prefix_photos,
+                stacks: prefix_stacks,
+                thumbs: batch_renders,
+                loaded: end,
+                total: photos.len(),
+            });
+        }
         wave += 1;
     }
 

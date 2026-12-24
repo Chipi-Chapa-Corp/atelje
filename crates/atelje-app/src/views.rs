@@ -9,23 +9,11 @@ use gpui::{
     div, img, px, relative,
 };
 
-use crate::app::{AteljeApp, DarkroomTab, FaderKind, GalleryFilter, MaskBrushMode, ViewMode};
+use crate::app::{
+    AteljeApp, CropHandle, DarkroomTab, FaderKind, GalleryFilter, MaskBrushMode, ViewMode,
+};
 use crate::icons::icon;
 use crate::theme::{self, Theme};
-
-fn fader_accent_rgb(kind: FaderKind) -> u32 {
-    match kind {
-        FaderKind::Shadows => 0x7C9CE5,
-        FaderKind::Highlights => 0xE8B86D,
-        FaderKind::Dehaze => 0x62C4D0,
-        FaderKind::Denoise => 0xB29BE8,
-        FaderKind::Detail => 0x72CE9C,
-        FaderKind::Vibrance => 0xE68592,
-        FaderKind::ColorRadius | FaderKind::ColorTolerance => 0x6EC5D8,
-        FaderKind::DoubleOpacity => 0xE0A27A,
-        FaderKind::Rotation => 0xD8B888,
-    }
-}
 
 fn is_bipolar_fader(kind: FaderKind) -> bool {
     matches!(
@@ -58,16 +46,31 @@ impl Render for AteljeApp {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_key_up(cx.listener(Self::handle_key_up))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if let Some(kind) = this.dragging_fader {
+                    let track_origin_x = 32.0f32;
+                    let track_w = 300.0f32;
+                    let x = (f32::from(ev.position.x) - track_origin_x).clamp(0.0, track_w);
+                    this.set_fader_normalized(kind, x / track_w, false, cx);
+                } else if this.dragging_crop.is_some() {
+                    this.update_crop_drag(f32::from(ev.position.x), f32::from(ev.position.y), cx);
+                }
+            }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    if this.dragging_cull_pan
-                        || this.dragging_fader.is_some()
-                        || this.dragging_split
-                        || this.dragging_pan
-                    {
+                    if this.dragging_fader.is_some() {
+                        this.finish_fader_drag(cx);
+                    }
+                    if this.dragging_crop.is_some() {
+                        this.dragging_crop = None;
+                        if let Some(folder) = &this.current_folder {
+                            let _ = atelje_core::save_album_state(folder, &this.photos);
+                        }
+                        cx.notify();
+                    }
+                    if this.dragging_cull_pan || this.dragging_split || this.dragging_pan {
                         this.dragging_cull_pan = false;
-                        this.dragging_fader = None;
                         this.dragging_split = false;
                         this.dragging_pan = false;
                         cx.notify();
@@ -88,6 +91,12 @@ impl Render for AteljeApp {
             .flex()
             .flex_col()
             .size_full()
+            .font_family(if cfg!(windows) {
+                "Segoe UI"
+            } else {
+                "Adwaita Sans"
+            })
+            .text_size(px(17.))
             .bg(t.surface_dim())
             .text_color(t.on_surface())
             .child(self.render_header(t, window, cx))
@@ -128,12 +137,12 @@ impl Render for AteljeApp {
                         .justify_center()
                         .child(
                             div()
-                                .px(px(20.))
-                                .py(px(11.))
+                                .px(px(22.))
+                                .py(px(12.))
                                 .rounded_full()
                                 .bg(t.surface_highest())
                                 .text_color(t.on_surface())
-                                .text_size(px(14.))
+                                .text_size(px(16.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .shadow(theme::floating_shadow())
                                 .child(toast.message),
@@ -153,7 +162,7 @@ impl AteljeApp {
         let show_wc = self.config.window_controls.should_show();
 
         div()
-            .h(px(60.))
+            .h(px(66.))
             .w_full()
             .px(px(16.))
             .flex()
@@ -188,11 +197,14 @@ impl AteljeApp {
                 let issues_n = self.count_issues();
                 let kept_n = self.count_kept();
                 let can_go_up = self.source_kind == SourceKind::LocalFolder
-                    && self
-                        .current_folder
-                        .as_ref()
-                        .and_then(|p| p.parent())
-                        .is_some_and(|p| p.is_dir());
+                    && self.current_folder.as_ref().is_some_and(|cur| {
+                        let pic = dirs::picture_dir()
+                            .or_else(|| dirs::home_dir().map(|h| h.join("Pictures")));
+                        if pic.as_ref() == Some(cur) || dirs::home_dir().as_ref() == Some(cur) {
+                            return false;
+                        }
+                        cur.parent().is_some_and(|p| p.is_dir())
+                    });
 
                 div()
                     .flex()
@@ -206,15 +218,15 @@ impl AteljeApp {
                                     this.navigate_up_folder(cx);
                                 }))
                                 .cursor_pointer()
-                                .w(px(40.))
-                                .h(px(40.))
+                                .w(px(44.))
+                                .h(px(44.))
                                 .rounded_full()
                                 .bg(t.surface_low())
                                 .hover(|s| s.bg(t.surface_high()))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(icon("icons/arrow-up.svg", px(17.), t.on_surface())),
+                                .child(icon("icons/arrow-up.svg", px(19.), t.on_surface())),
                         )
                     })
                     .child(
@@ -237,25 +249,25 @@ impl AteljeApp {
                                 cx.notify();
                             }))
                             .cursor_pointer()
-                            .h(px(42.))
-                            .px(px(16.))
+                            .h(px(46.))
+                            .px(px(18.))
                             .rounded_full()
                             .bg(t.surface_high())
                             .hover(|s| s.bg(t.surface_highest()))
                             .flex()
                             .items_center()
-                            .gap(px(9.))
-                            .child(icon(src_icon, px(18.), t.on_surface()))
+                            .gap(px(10.))
+                            .child(icon(src_icon, px(20.), t.on_surface()))
                             .child(
                                 div()
-                                    .text_size(px(15.))
-                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(px(17.))
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.on_surface())
                                     .child(self.album_name.clone()),
                             )
                             .child(icon(
                                 "icons/chevron-down.svg",
-                                px(15.),
+                                px(17.),
                                 t.on_surface_variant(),
                             )),
                     )
@@ -321,18 +333,18 @@ impl AteljeApp {
                     .child(self.back_pill(t, self.album_name.clone(), ViewMode::Gallery, cx))
                     .child(
                         div()
-                            .h(px(40.))
-                            .px(px(14.))
+                            .h(px(44.))
+                            .px(px(16.))
                             .rounded_full()
                             .bg(t.surface_low())
                             .flex()
                             .items_center()
-                            .gap(px(7.))
-                            .child(icon("icons/layers.svg", px(16.), t.on_surface_variant()))
+                            .gap(px(8.))
+                            .child(icon("icons/layers.svg", px(18.), t.on_surface_variant()))
                             .child(
                                 div()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.on_surface())
                                     .child(format!("Burst {burst_pos} / {burst_count}")),
                             ),
@@ -352,10 +364,10 @@ impl AteljeApp {
                                             this.set_cull_pane_count(2, cx);
                                         }))
                                         .cursor_pointer()
-                                        .h(px(40.))
-                                        .px(px(14.))
-                                        .rounded_l(px(20.))
-                                        .rounded_r(px(8.))
+                                        .h(px(44.))
+                                        .px(px(16.))
+                                        .rounded_l(px(22.))
+                                        .rounded_r(px(9.))
                                         .bg(if two_on {
                                             t.primary_container()
                                         } else {
@@ -373,8 +385,8 @@ impl AteljeApp {
                                         } else {
                                             t.on_surface_variant()
                                         })
-                                        .text_size(px(14.))
-                                        .font_weight(FontWeight::BOLD)
+                                        .text_size(px(15.))
+                                        .font_weight(FontWeight::SEMIBOLD)
                                         .flex()
                                         .items_center()
                                         .child("2-up"),
@@ -386,10 +398,10 @@ impl AteljeApp {
                                             this.set_cull_pane_count(3, cx);
                                         }))
                                         .cursor_pointer()
-                                        .h(px(40.))
-                                        .px(px(14.))
-                                        .rounded_l(px(8.))
-                                        .rounded_r(px(20.))
+                                        .h(px(44.))
+                                        .px(px(16.))
+                                        .rounded_l(px(9.))
+                                        .rounded_r(px(22.))
                                         .bg(if three_on {
                                             t.primary_container()
                                         } else {
@@ -407,8 +419,8 @@ impl AteljeApp {
                                         } else {
                                             t.on_surface_variant()
                                         })
-                                        .text_size(px(14.))
-                                        .font_weight(FontWeight::BOLD)
+                                        .text_size(px(15.))
+                                        .font_weight(FontWeight::SEMIBOLD)
                                         .flex()
                                         .items_center()
                                         .child("3-up"),
@@ -420,40 +432,41 @@ impl AteljeApp {
             ViewMode::Darkroom => {
                 let can_undo = !self.undo_stack.is_empty();
                 let can_redo = !self.redo_stack.is_empty();
-                let unsaved = self
-                    .darkroom_photo_idx
-                    .is_some_and(|idx| self.has_unsaved_changes(idx));
+                let has_edits = self.darkroom_photo_idx.is_some_and(|idx| {
+                    !self.photos[idx].recipe.is_identity()
+                        || self.photos[idx].recipe.active_mask.is_some()
+                });
 
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(10.))
                     .child(self.back_pill(t, "Gallery".into(), ViewMode::Gallery, cx))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(3.))
+                            .gap(px(2.))
                             .child(
                                 div()
                                     .id("darkroom-undo-btn")
                                     .on_click(cx.listener(|this, _, _, cx| this.undo(cx)))
                                     .cursor_pointer()
-                                    .h(px(40.))
-                                    .px(px(13.))
-                                    .rounded_l(px(20.))
+                                    .h(px(44.))
+                                    .px(px(16.))
+                                    .rounded_l_full()
                                     .rounded_r(px(8.))
                                     .bg(t.surface_low())
                                     .hover(|s| s.bg(t.surface_high()))
                                     .opacity(if can_undo { 1.0 } else { 0.4 })
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.))
-                                    .child(icon("icons/undo.svg", px(16.), t.on_surface()))
+                                    .gap(px(7.))
+                                    .child(icon("icons/undo.svg", px(18.), t.on_surface()))
                                     .child(
                                         div()
-                                            .text_size(px(14.))
-                                            .font_weight(FontWeight::BOLD)
+                                            .text_size(px(16.))
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.on_surface())
                                             .child("Undo"),
                                     ),
@@ -463,42 +476,40 @@ impl AteljeApp {
                                     .id("darkroom-redo-btn")
                                     .on_click(cx.listener(|this, _, _, cx| this.redo(cx)))
                                     .cursor_pointer()
-                                    .h(px(40.))
-                                    .w(px(40.))
+                                    .h(px(44.))
+                                    .w(px(44.))
                                     .rounded_l(px(8.))
-                                    .rounded_r(px(20.))
+                                    .rounded_r_full()
                                     .bg(t.surface_low())
                                     .hover(|s| s.bg(t.surface_high()))
                                     .opacity(if can_redo { 1.0 } else { 0.4 })
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(icon("icons/redo.svg", px(16.), t.on_surface())),
+                                    .child(icon("icons/redo.svg", px(18.), t.on_surface())),
                             ),
                     )
-                    .when(unsaved, |el| {
+                    .when(has_edits, |el| {
                         el.child(
                             div()
-                                .h(px(34.))
-                                .px(px(12.))
+                                .id("darkroom-reset-all")
+                                .on_click(cx.listener(|this, _, _, cx| this.reset_all_edits(cx)))
+                                .cursor_pointer()
+                                .h(px(44.))
+                                .px(px(16.))
                                 .rounded_full()
-                                .bg(theme::hex_alpha(0xE8B86D, 0x26))
+                                .bg(t.surface_low())
+                                .hover(|s| s.bg(t.surface_high()))
                                 .flex()
                                 .items_center()
                                 .gap(px(7.))
+                                .child(icon("icons/reset.svg", px(17.), t.on_surface_variant()))
                                 .child(
                                     div()
-                                        .w(px(7.))
-                                        .h(px(7.))
-                                        .rounded_full()
-                                        .bg(theme::hex(0xE8B86D)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(theme::hex(0xF0CA8C))
-                                        .child("Unsaved"),
+                                        .text_size(px(16.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.on_surface_variant())
+                                        .child("Reset"),
                                 ),
                         )
                     })
@@ -517,19 +528,17 @@ impl AteljeApp {
         div()
             .flex()
             .items_center()
-            .gap(px(4.))
+            .gap(px(3.))
             .children(tabs.into_iter().enumerate().map(|(i, (tab, svg_path, id))| {
                 let active = self.darkroom_tab == tab;
                 let mut btn = div()
                     .id(id)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.darkroom_tab = tab;
-                        this.color_pick_cursor = None;
-                        cx.notify();
+                        this.set_darkroom_tab(tab, cx);
                     }))
                     .cursor_pointer()
-                    .w(px(54.))
-                    .h(px(42.))
+                    .w(px(58.))
+                    .h(px(46.))
                     .flex()
                     .items_center()
                     .justify_center();
@@ -539,9 +548,9 @@ impl AteljeApp {
                 } else {
                     let b = btn.bg(t.surface_low()).hover(|s| s.bg(t.surface_high()));
                     if i == 0 {
-                        b.rounded_l(px(21.)).rounded_r(px(10.))
+                        b.rounded_l(px(23.)).rounded_r(px(10.))
                     } else if i == 3 {
-                        b.rounded_l(px(10.)).rounded_r(px(21.))
+                        b.rounded_l(px(10.)).rounded_r(px(23.))
                     } else {
                         b.rounded(px(10.))
                     }
@@ -549,7 +558,7 @@ impl AteljeApp {
 
                 btn.child(icon(
                     svg_path,
-                    px(19.),
+                    px(21.),
                     if active {
                         t.on_primary()
                     } else {
@@ -577,19 +586,19 @@ impl AteljeApp {
                         .id("apply-cull-btn")
                         .on_click(cx.listener(|this, _, _, cx| this.apply_cull_moves(cx)))
                         .cursor_pointer()
-                        .h(px(40.))
-                        .px(px(16.))
+                        .h(px(44.))
+                        .px(px(18.))
                         .rounded_full()
                         .bg(t.error_container())
                         .hover(|s| s.opacity(0.92))
                         .flex()
                         .items_center()
-                        .gap(px(7.))
-                        .child(icon("icons/trash.svg", px(16.), t.on_error_container()))
+                        .gap(px(8.))
+                        .child(icon("icons/trash.svg", px(18.), t.on_error_container()))
                         .child(
                             div()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::BOLD)
+                                .text_size(px(16.))
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.on_error_container())
                                 .child(format!("Trim {dropped_n}")),
                         ),
@@ -601,19 +610,19 @@ impl AteljeApp {
                         .id("cull-keep-best-only")
                         .on_click(cx.listener(|this, _, _, cx| this.keep_best_drop_rest(cx)))
                         .cursor_pointer()
-                        .h(px(40.))
-                        .px(px(16.))
+                        .h(px(44.))
+                        .px(px(18.))
                         .rounded_full()
                         .bg(t.tertiary_container())
                         .hover(|s| s.opacity(0.92))
                         .flex()
                         .items_center()
-                        .gap(px(7.))
-                        .child(icon("icons/check.svg", px(16.), t.on_tertiary_container()))
+                        .gap(px(8.))
+                        .child(icon("icons/check.svg", px(18.), t.on_tertiary_container()))
                         .child(
                             div()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::BOLD)
+                                .text_size(px(16.))
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.on_tertiary_container())
                                 .child("Keep ★ #1 only"),
                         ),
@@ -623,22 +632,22 @@ impl AteljeApp {
                         .id("cull-next-burst")
                         .on_click(cx.listener(|this, _, _, cx| this.step_cull_stack(1, cx)))
                         .cursor_pointer()
-                        .h(px(40.))
-                        .px(px(16.))
+                        .h(px(44.))
+                        .px(px(18.))
                         .rounded_full()
                         .bg(t.primary())
                         .hover(|s| s.opacity(0.92))
                         .flex()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(px(7.))
                         .child(
                             div()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::EXTRA_BOLD)
+                                .text_size(px(16.))
+                                .font_weight(FontWeight::BOLD)
                                 .text_color(t.on_primary())
                                 .child("Next"),
                         )
-                        .child(icon("icons/arrow-right.svg", px(15.), t.on_primary())),
+                        .child(icon("icons/arrow-right.svg", px(17.), t.on_primary())),
                 )
             })
             .when(self.view == ViewMode::Darkroom, |el| {
@@ -650,8 +659,8 @@ impl AteljeApp {
                             cx.notify();
                         }))
                         .cursor_pointer()
-                        .w(px(40.))
-                        .h(px(40.))
+                        .w(px(44.))
+                        .h(px(44.))
                         .rounded_full()
                         .bg(if self.split_compare {
                             t.primary_container()
@@ -664,7 +673,7 @@ impl AteljeApp {
                         .justify_center()
                         .child(icon(
                             "icons/split.svg",
-                            px(17.),
+                            px(19.),
                             if self.split_compare {
                                 t.on_primary_container()
                             } else {
@@ -672,8 +681,13 @@ impl AteljeApp {
                             },
                         )),
                 )
-                .child(
-                    // M3E Split Save Button: [ Save | ▾ ]
+                .child({
+                    // M3E Split Save Button: calm tonal when clean, bold Filled Primary when unsaved changes exist!
+                    let dirty = self
+                        .darkroom_photo_idx
+                        .is_some_and(|idx| self.has_unsaved_changes(idx));
+                    let save_bg = if dirty { t.primary() } else { t.surface_high() };
+                    let save_fg = if dirty { t.on_primary() } else { t.on_surface_variant() };
                     div()
                         .flex()
                         .items_center()
@@ -685,22 +699,28 @@ impl AteljeApp {
                                     this.save_darkroom_photo(false, cx);
                                 }))
                                 .cursor_pointer()
-                                .h(px(40.))
-                                .px(px(16.))
+                                .h(px(44.))
+                                .px(px(18.))
                                 .rounded_l_full()
                                 .rounded_r(px(6.))
-                                .bg(t.primary())
+                                .bg(save_bg)
                                 .hover(|s| s.opacity(0.92))
                                 .flex()
                                 .items_center()
-                                .gap(px(7.))
-                                .child(icon("icons/save.svg", px(16.), t.on_primary()))
+                                .gap(px(8.))
+                                .child(icon("icons/save.svg", px(18.), save_fg))
                                 .child(
                                     div()
-                                        .text_size(px(14.))
-                                        .font_weight(FontWeight::EXTRA_BOLD)
-                                        .text_color(t.on_primary())
-                                        .child(if self.save_busy { "Saving…" } else { "Save" }),
+                                        .text_size(px(16.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(save_fg)
+                                        .child(if self.save_busy {
+                                            "Saving…"
+                                        } else if dirty {
+                                            "Save •"
+                                        } else {
+                                            "Save"
+                                        }),
                                 ),
                         )
                         .child(
@@ -713,18 +733,18 @@ impl AteljeApp {
                                     cx.notify();
                                 }))
                                 .cursor_pointer()
-                                .h(px(40.))
-                                .w(px(34.))
+                                .h(px(44.))
+                                .w(px(38.))
                                 .rounded_l(px(6.))
                                 .rounded_r_full()
-                                .bg(t.primary())
+                                .bg(save_bg)
                                 .hover(|s| s.opacity(0.92))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(icon("icons/chevron-down.svg", px(14.), t.on_primary())),
-                        ),
-                )
+                                .child(icon("icons/chevron-down.svg", px(16.), save_fg)),
+                        )
+                })
             })
             .child(
                 div()
@@ -736,8 +756,8 @@ impl AteljeApp {
                         cx.notify();
                     }))
                     .cursor_pointer()
-                    .w(px(40.))
-                    .h(px(40.))
+                    .w(px(44.))
+                    .h(px(44.))
                     .rounded_full()
                     .bg(if self.settings_open {
                         t.primary_container()
@@ -750,7 +770,7 @@ impl AteljeApp {
                     .justify_center()
                     .child(icon(
                         "icons/settings.svg",
-                        px(18.),
+                        px(20.),
                         if self.settings_open {
                             t.on_primary_container()
                         } else {
@@ -827,19 +847,19 @@ impl AteljeApp {
                 cx.notify();
             }))
             .cursor_pointer()
-            .h(px(40.))
-            .px(px(16.))
+            .h(px(46.))
+            .px(px(18.))
             .rounded_full()
             .bg(t.surface_high())
             .hover(|s| s.bg(t.surface_highest()))
             .flex()
             .items_center()
-            .gap(px(8.))
-            .child(icon("icons/arrow-left.svg", px(16.), t.on_surface()))
+            .gap(px(9.))
+            .child(icon("icons/arrow-left.svg", px(18.), t.on_surface()))
             .child(
                 div()
-                    .text_size(px(15.))
-                    .font_weight(FontWeight::BOLD)
+                    .text_size(px(17.))
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(t.on_surface())
                     .child(label),
             )
@@ -863,12 +883,12 @@ impl AteljeApp {
                 cx.notify();
             }))
             .cursor_pointer()
-            .h(px(40.))
-            .px(px(16.))
+            .h(px(46.))
+            .px(px(18.))
             .flex()
             .items_center()
-            .text_size(px(14.))
-            .font_weight(FontWeight::BOLD);
+            .text_size(px(16.))
+            .font_weight(FontWeight::SEMIBOLD);
 
         el = if selected {
             el.rounded_full()
@@ -880,18 +900,18 @@ impl AteljeApp {
                 .hover(|s| s.bg(t.surface_high()))
                 .text_color(t.on_surface_variant());
             if is_first {
-                e.rounded_l(px(20.)).rounded_r(px(9.))
+                e.rounded_l(px(23.)).rounded_r(px(10.))
             } else if is_last {
-                e.rounded_l(px(9.)).rounded_r(px(20.))
+                e.rounded_l(px(10.)).rounded_r(px(23.))
             } else {
-                e.rounded(px(9.))
+                e.rounded(px(10.))
             }
         };
 
         el.child(label)
     }
 
-    // === M3E FILLED TONAL FOLDER / ALBUM CARD (SOLID FOOTER, ZERO OVERLAY SLOP) ===
+    // === SLEEK COMPACT M3E HORIZONTAL FOLDER / ALBUM CARD (ALL 4 CORNERS ROUNDED, ZERO BLEED) ===
     #[allow(clippy::too_many_arguments)]
     fn render_folder_card(
         &self,
@@ -905,28 +925,37 @@ impl AteljeApp {
         on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut top = div()
-            .w_full()
-            .h(px(110.))
-            .bg(t.surface_high())
-            .overflow_hidden();
+        let mut thumb_box = div()
+            .w(px(52.))
+            .h(px(52.))
+            .flex_shrink_0()
+            .rounded(px(14.))
+            .bg(if active {
+                theme::hex_alpha(0x000000, 0x22)
+            } else {
+                t.surface_high()
+            })
+            .flex()
+            .items_center()
+            .justify_center();
 
         if let Some(im) = cover {
-            top = top.child(
+            thumb_box = thumb_box.child(
                 img(im)
                     .size_full()
-                    .rounded_t(px(20.))
+                    .rounded(px(14.))
                     .object_fit(ObjectFit::Cover),
             );
         } else {
-            top = top.child(
-                div()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon(icon_path, px(30.), t.on_surface_variant())),
-            );
+            thumb_box = thumb_box.child(icon(
+                icon_path,
+                px(22.),
+                if active {
+                    t.on_primary_container()
+                } else {
+                    t.on_surface_variant()
+                },
+            ));
         }
 
         div()
@@ -935,8 +964,10 @@ impl AteljeApp {
             .cursor_pointer()
             .flex_1()
             .min_w_0()
+            .h(px(68.))
+            .p(px(8.))
+            .pr(px(14.))
             .rounded(px(20.))
-            .overflow_hidden()
             .bg(if active {
                 t.primary_container()
             } else {
@@ -950,26 +981,36 @@ impl AteljeApp {
                 }
             })
             .flex()
-            .flex_col()
-            .child(top)
+            .items_center()
+            .gap(px(12.))
+            .child(thumb_box)
             .child(
                 div()
-                    .h(px(46.))
-                    .px(px(12.))
+                    .flex_1()
+                    .min_w_0()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
+                    .flex_col()
+                    .gap(px(2.))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if active {
+                                t.on_primary_container()
+                            } else {
+                                t.on_surface()
+                            })
+                            .truncate()
+                            .child(title),
+                    )
+                    .child(
+                        div()
                             .flex()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(5.))
                             .child(icon(
                                 icon_path,
-                                px(16.),
+                                px(13.),
                                 if active {
                                     t.on_primary_container()
                                 } else {
@@ -978,39 +1019,15 @@ impl AteljeApp {
                             ))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(if active {
                                         t.on_primary_container()
                                     } else {
-                                        t.on_surface()
+                                        t.on_surface_variant()
                                     })
-                                    .truncate()
-                                    .child(title),
+                                    .child(count),
                             ),
-                    )
-                    .child(
-                        div()
-                            .h(px(24.))
-                            .px(px(9.))
-                            .rounded_full()
-                            .bg(if active {
-                                theme::hex_alpha(0x000000, 0x26)
-                            } else {
-                                t.surface_highest()
-                            })
-                            .text_color(if active {
-                                t.on_primary_container()
-                            } else {
-                                t.on_surface_variant()
-                            })
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::BOLD)
-                            .flex()
-                            .items_center()
-                            .child(count),
                     ),
             )
             .into_any_element()
@@ -1136,15 +1153,15 @@ impl AteljeApp {
         } else {
             Vec::new()
         };
-        let sub_cols = ((usable_w / 228.0).floor() as usize).clamp(3, 6);
+        let sub_cols = ((usable_w / 248.0).floor() as usize).clamp(3, 6);
         let sub_row_count = subfolders.len().div_ceil(sub_cols);
         let subfolders_h = if sub_row_count > 0 {
-            sub_row_count as f32 * (156.0 + 10.0) + 12.0
+            sub_row_count as f32 * (68.0 + 10.0) + 10.0
         } else {
             0.0
         };
 
-        let scroll_viewport_h = (viewport_h - 60.0).max(200.0);
+        let scroll_viewport_h = (viewport_h - 66.0).max(200.0);
         let total_content_h = subfolders_h + cur_y + 24.0;
         self.gallery_max_scroll = (total_content_h - scroll_viewport_h).max(0.0) as f64;
 
@@ -1398,32 +1415,22 @@ impl AteljeApp {
                                     );
                                 }
 
-                                // Subtle M3E state-layer hover tint (no harsh border or radius snap!)
-                                if is_hovered {
-                                    card = card.child(
-                                        div()
-                                            .absolute()
-                                            .inset_0()
-                                            .bg(theme::hex_alpha(0xFFFFFF, 0x10)),
-                                    );
-                                }
-
                                 if has_issues {
                                     card = card.child(
                                         div()
                                             .absolute()
-                                            .top(px(9.))
-                                            .left(px(9.))
-                                            .w(px(30.))
-                                            .h(px(30.))
-                                            .rounded(px(11.))
+                                            .top(px(10.))
+                                            .left(px(10.))
+                                            .w(px(34.))
+                                            .h(px(34.))
+                                            .rounded(px(12.))
                                             .bg(t.overlay_dark())
                                             .flex()
                                             .items_center()
                                             .justify_center()
                                             .child(icon(
                                                 "icons/sparkles.svg",
-                                                px(15.),
+                                                px(17.),
                                                 theme::hex(0xE8B86D),
                                             )),
                                     );
@@ -1434,11 +1441,11 @@ impl AteljeApp {
                                     card = card.child(
                                         div()
                                             .absolute()
-                                            .top(px(9.))
-                                            .right(px(9.))
-                                            .h(px(30.))
-                                            .px(px(10.))
-                                            .rounded(px(11.))
+                                            .top(px(10.))
+                                            .right(px(10.))
+                                            .h(px(34.))
+                                            .px(px(11.))
+                                            .rounded(px(12.))
                                             .bg(if skimmed {
                                                 t.primary()
                                             } else {
@@ -1446,10 +1453,10 @@ impl AteljeApp {
                                             })
                                             .flex()
                                             .items_center()
-                                            .gap(px(5.))
+                                            .gap(px(6.))
                                             .child(icon(
                                                 "icons/layers.svg",
-                                                px(14.),
+                                                px(16.),
                                                 if skimmed {
                                                     t.on_primary()
                                                 } else {
@@ -1458,8 +1465,8 @@ impl AteljeApp {
                                             ))
                                             .child(
                                                 div()
-                                                    .text_size(px(14.))
-                                                    .font_weight(FontWeight::EXTRA_BOLD)
+                                                    .text_size(px(15.))
+                                                    .font_weight(FontWeight::BOLD)
                                                     .text_color(if skimmed {
                                                         t.on_primary()
                                                     } else {
@@ -1478,18 +1485,18 @@ impl AteljeApp {
                                     card = card.child(
                                         div()
                                             .absolute()
-                                            .bottom(px(9.))
-                                            .right(px(9.))
-                                            .w(px(30.))
-                                            .h(px(30.))
-                                            .rounded(px(11.))
+                                            .bottom(px(10.))
+                                            .right(px(10.))
+                                            .w(px(34.))
+                                            .h(px(34.))
+                                            .rounded(px(12.))
                                             .bg(t.tertiary())
                                             .flex()
                                             .items_center()
                                             .justify_center()
                                             .child(icon(
                                                 "icons/check.svg",
-                                                px(16.),
+                                                px(18.),
                                                 t.on_tertiary(),
                                             )),
                                     );
@@ -1558,11 +1565,11 @@ impl AteljeApp {
             self.cull_slots.clone()
         };
         let pane_count = slots.len().max(1);
-        let strip_h = 74.0f32;
+        let strip_h = 80.0f32;
         let pane_gap = 10.0f32;
         let stage_w = (viewport_w - 28.0 - pane_gap * (pane_count.saturating_sub(1) as f32))
             / pane_count as f32;
-        let stage_h = (viewport_h - 60.0 - strip_h - 24.0).max(260.0);
+        let stage_h = (viewport_h - 66.0 - strip_h - 24.0).max(260.0);
         let zoom = self.cull_zoom.clamp(1.0, 6.0);
 
         div()
@@ -1982,10 +1989,9 @@ impl AteljeApp {
                                     .cursor_pointer()
                                     .relative()
                                     .flex_shrink_0()
-                                    .w(px(56.))
-                                    .h(px(56.))
-                                    .rounded(px(14.))
-                                    .overflow_hidden()
+                                    .w(px(62.))
+                                    .h(px(62.))
+                                    .rounded(px(15.))
                                     .bg(t.surface_container())
                                     .when(p.decision == PhotoDecision::Dropped, |el| {
                                         el.opacity(0.32)
@@ -1995,7 +2001,7 @@ impl AteljeApp {
                                     th = th.child(
                                         img(im)
                                             .size_full()
-                                            .rounded(px(14.))
+                                            .rounded(px(15.))
                                             .object_fit(ObjectFit::Cover),
                                     );
                                 }
@@ -2003,10 +2009,10 @@ impl AteljeApp {
                                     th = th.child(
                                         div()
                                             .absolute()
-                                            .top(px(4.))
-                                            .left(px(4.))
-                                            .w(px(20.))
-                                            .h(px(20.))
+                                            .top(px(5.))
+                                            .left(px(5.))
+                                            .w(px(22.))
+                                            .h(px(22.))
                                             .rounded(px(7.))
                                             .bg(if focused {
                                                 t.primary()
@@ -2018,8 +2024,8 @@ impl AteljeApp {
                                             } else {
                                                 t.on_surface()
                                             })
-                                            .text_size(px(11.))
-                                            .font_weight(FontWeight::EXTRA_BOLD)
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::BOLD)
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -2029,15 +2035,15 @@ impl AteljeApp {
                                     th = th.child(
                                         div()
                                             .absolute()
-                                            .top(px(4.))
-                                            .left(px(4.))
-                                            .px(px(5.))
-                                            .h(px(18.))
+                                            .top(px(5.))
+                                            .left(px(5.))
+                                            .px(px(6.))
+                                            .h(px(20.))
                                             .rounded(px(6.))
                                             .bg(t.overlay_dark())
                                             .text_color(t.on_surface_variant())
-                                            .text_size(px(10.))
-                                            .font_weight(FontWeight::BOLD)
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .flex()
                                             .items_center()
                                             .child(format!("#{}", pos + 1)),
@@ -2047,10 +2053,11 @@ impl AteljeApp {
                                     th = th.child(
                                         div()
                                             .absolute()
-                                            .bottom_0()
-                                            .left_0()
-                                            .right_0()
-                                            .h(px(5.))
+                                            .bottom(px(5.))
+                                            .left(px(12.))
+                                            .right(px(12.))
+                                            .h(px(4.))
+                                            .rounded_full()
                                             .bg(if p.decision == PhotoDecision::Kept {
                                                 t.tertiary()
                                             } else {
@@ -2064,7 +2071,7 @@ impl AteljeApp {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(13.))
+                            .text_size(px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.on_surface_variant())
                             .child(format!("{} frames", stack.len())),
@@ -2119,17 +2126,27 @@ impl AteljeApp {
                     (photo.width.max(1) as f32, photo.height.max(1) as f32)
                 }
             });
-        let photo_aspect = (src_w / src_h).clamp(0.25, 4.0);
+        let crop_rect = photo.recipe.crop_doc.crop_rect;
+        let is_crop_tab = self.darkroom_tab == DarkroomTab::CropDoc;
+        let crop_aspect_scale = if !is_crop_tab && photo.recipe.crop_doc.has_crop() {
+            let cw = (crop_rect[2] - crop_rect[0]).max(0.05);
+            let ch = (crop_rect[3] - crop_rect[1]).max(0.05);
+            cw / ch
+        } else {
+            1.0
+        };
+        let photo_aspect = ((src_w / src_h) * crop_aspect_scale).clamp(0.25, 4.0);
 
-        let sidebar_w = 284.0f32;
-        let header_h = 60.0f32;
+        let sidebar_w = 336.0f32;
+        let header_h = 66.0f32;
         let left_offset = if self.panel_hidden {
             14.0
         } else {
-            14.0 + sidebar_w + 12.0
+            14.0 + sidebar_w + 16.0
         };
-        let stage_w = (viewport_w - left_offset - 14.0).max(320.0);
-        let stage_h = (viewport_h - header_h - 14.0).max(260.0);
+        let crop_pad = if is_crop_tab { 28.0 } else { 0.0 };
+        let stage_w = (viewport_w - left_offset - 16.0 - crop_pad).max(320.0);
+        let stage_h = (viewport_h - header_h - 16.0 - crop_pad).max(260.0);
 
         let (base_w, base_h) = if stage_w / stage_h > photo_aspect {
             let h = stage_h;
@@ -2141,14 +2158,17 @@ impl AteljeApp {
         let zoom = self.darkroom_zoom.clamp(1.0, 6.0);
         let disp_w = base_w * zoom;
         let disp_h = base_h * zoom;
-        let max_pan_x = ((disp_w - stage_w) * 0.5).max(0.0);
-        let max_pan_y = ((disp_h - stage_h) * 0.5).max(0.0);
+        let outer_stage_w = stage_w + crop_pad;
+        let outer_stage_h = stage_h + crop_pad;
+        let max_pan_x = ((disp_w - outer_stage_w) * 0.5).max(0.0);
+        let max_pan_y = ((disp_h - outer_stage_h) * 0.5).max(0.0);
         let pan_x = self.darkroom_pan.0.clamp(-max_pan_x, max_pan_x);
         let pan_y = self.darkroom_pan.1.clamp(-max_pan_y, max_pan_y);
-        let img_left_local = (stage_w - disp_w) * 0.5 + pan_x;
-        let img_top_local = (stage_h - disp_h) * 0.5 + pan_y;
+        let img_left_local = (outer_stage_w - disp_w) * 0.5 + pan_x;
+        let img_top_local = (outer_stage_h - disp_h) * 0.5 + pan_y;
         let img_origin_x = left_offset + img_left_local;
         let img_origin_y = header_h + img_top_local;
+        self.darkroom_stage_rect = (img_origin_x, img_origin_y, disp_w, disp_h);
 
         let thumb_fallback = self.darkroom_thumb_fallback.clone();
         let stage_img = self
@@ -2161,26 +2181,31 @@ impl AteljeApp {
         let is_mask_click =
             self.darkroom_tab == DarkroomTab::Tone && (self.mask_tool_active || has_mask);
         let picker_ring_px = (sample_radius as f32 * 2.0 * (disp_w / src_w)).clamp(10.0, 140.0);
+        let photo_radius = if zoom > 1.01 { 0. } else { 16. };
 
         div()
             .size_full()
             .px(px(14.))
             .pb(px(14.))
             .flex()
-            .gap(px(12.))
+            .gap(px(16.))
             .when(!self.panel_hidden, |el| {
                 el.child(
+                    // Unified M3E Side Sheet (controls sit directly on the sheet — zero nested card-per-slider!)
                     div()
                         .w(px(sidebar_w))
                         .h_full()
+                        .p(px(18.))
+                        .rounded(px(28.))
+                        .bg(t.surface_low())
                         .flex()
                         .flex_col()
-                        .gap(px(9.))
+                        .gap(px(14.))
                         .when(has_mask, |col| {
                             col.child(
                                 div()
                                     .h(px(44.))
-                                    .px(px(12.))
+                                    .px(px(14.))
                                     .rounded_full()
                                     .bg(t.primary_container())
                                     .flex()
@@ -2190,26 +2215,29 @@ impl AteljeApp {
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(9.))
+                                            .gap(px(10.))
                                             .when_some(self.mask_silhouette.clone(), |el, sil| {
                                                 el.child(
                                                     div()
                                                         .w(px(24.))
                                                         .h(px(24.))
                                                         .rounded(px(7.))
-                                                        .overflow_hidden()
-                                                        .child(img(sil).size_full()),
+                                                        .child(
+                                                            img(sil)
+                                                                .size_full()
+                                                                .rounded(px(7.)),
+                                                        ),
                                                 )
                                             })
                                             .child(
                                                 div()
-                                                    .text_size(px(14.))
-                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_size(px(15.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(t.on_primary_container())
                                                     .child(if mask_inverted {
                                                         "Mask (Inverted)"
                                                     } else {
-                                                        "Mask 1"
+                                                        "Mask"
                                                     }),
                                             ),
                                     )
@@ -2220,16 +2248,16 @@ impl AteljeApp {
                                                 this.clear_active_mask(cx);
                                             }))
                                             .cursor_pointer()
-                                            .w(px(28.))
-                                            .h(px(28.))
+                                            .w(px(30.))
+                                            .h(px(30.))
                                             .rounded_full()
-                                            .bg(theme::hex_alpha(0x000000, 0x38))
+                                            .hover(|s| s.bg(theme::hex_alpha(0x000000, 0x22)))
                                             .flex()
                                             .items_center()
                                             .justify_center()
                                             .child(icon(
                                                 "icons/x.svg",
-                                                px(13.),
+                                                px(15.),
                                                 t.on_primary_container(),
                                             )),
                                     ),
@@ -2252,16 +2280,15 @@ impl AteljeApp {
                 )
             })
             .child(
+                // Seamless canvas stage directly on surface_dim (no empty gray letterbox pillars!)
                 div()
                     .id("darkroom-photo-stage")
                     .relative()
                     .flex_1()
                     .h_full()
-                    .rounded(px(20.))
                     .overflow_hidden()
-                    .bg(t.surface_container())
                     .when(is_color_pick || is_mask_click, |el| el.cursor_crosshair())
-                    .when(zoom > 1.01 && !is_color_pick && !is_mask_click, |el| {
+                    .when(zoom > 1.01 && !is_color_pick && !is_mask_click && !is_crop_tab, |el| {
                         el.cursor_grab()
                     })
                     .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
@@ -2294,7 +2321,7 @@ impl AteljeApp {
                                 let v =
                                     (f32::from(ev.position.y) - img_origin_y) / disp_h.max(1.0);
                                 this.handle_stage_click(u, v, cx);
-                            } else if this.darkroom_zoom > 1.01 {
+                            } else if !is_crop_tab && this.darkroom_zoom > 1.01 {
                                 this.dragging_pan = true;
                                 this.pan_last_pos =
                                     (f32::from(ev.position.x), f32::from(ev.position.y));
@@ -2326,15 +2353,18 @@ impl AteljeApp {
                             .top(px(img_top_local))
                             .w(px(disp_w))
                             .h(px(disp_h))
-                            .rounded(px(if zoom > 1.01 { 0. } else { 14. }))
-                            .overflow_hidden()
                             .when(!hires_loaded || fade_alpha < 0.99, |el| {
                                 el.when_some(thumb_fallback, |el2, im| {
                                     el2.child(
                                         div()
                                             .absolute()
                                             .inset_0()
-                                            .child(img(im).size_full().object_fit(ObjectFit::Fill)),
+                                            .child(
+                                                img(im)
+                                                    .size_full()
+                                                    .rounded(px(photo_radius))
+                                                    .object_fit(ObjectFit::Fill),
+                                            ),
                                     )
                                 })
                             })
@@ -2345,9 +2375,70 @@ impl AteljeApp {
                                             .absolute()
                                             .inset_0()
                                             .opacity(fade_alpha)
-                                            .child(img(im).size_full().object_fit(ObjectFit::Fill)),
+                                            .child(
+                                                img(im)
+                                                    .size_full()
+                                                    .rounded(px(photo_radius))
+                                                    .object_fit(ObjectFit::Fill),
+                                            ),
                                     )
                                 })
+                            })
+                            // Live interactive M3E Crop Box on Crop tab!
+                            .when(is_crop_tab, |el| {
+                                let [cx0, cy0, cx1, cy1] = crop_rect;
+                                let bx = cx0 * disp_w;
+                                let by = cy0 * disp_h;
+                                let bw = ((cx1 - cx0) * disp_w).max(24.0);
+                                let bh = ((cy1 - cy0) * disp_h).max(24.0);
+                                let scrim = theme::hex_alpha(0x000000, 0x99);
+                                let line_c = theme::hex_alpha(0xFFFFFF, 0x48);
+                                el
+                                    // Dimmed scrim outside crop box (4 strips)
+                                    .child(div().absolute().top_0().left_0().right_0().h(px(by)).bg(scrim))
+                                    .child(div().absolute().top(px(by + bh)).bottom_0().left_0().right_0().bg(scrim))
+                                    .child(div().absolute().top(px(by)).h(px(bh)).left_0().w(px(bx)).bg(scrim))
+                                    .child(div().absolute().top(px(by)).h(px(bh)).left(px(bx + bw)).right_0().bg(scrim))
+                                    // Interactive crop frame (drag inside to move)
+                                    .child(
+                                        div()
+                                            .id("crop-box-move")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.begin_crop_drag(
+                                                        CropHandle::Move,
+                                                        f32::from(ev.position.x),
+                                                        f32::from(ev.position.y),
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .cursor_move()
+                                            .absolute()
+                                            .left(px(bx))
+                                            .top(px(by))
+                                            .w(px(bw))
+                                            .h(px(bh))
+                                            .border_2()
+                                            .border_color(t.primary())
+                                            // Rule-of-thirds gridlines
+                                            .child(div().absolute().top(relative(1.0 / 3.0)).left_0().right_0().h(px(1.)).bg(line_c))
+                                            .child(div().absolute().top(relative(2.0 / 3.0)).left_0().right_0().h(px(1.)).bg(line_c))
+                                            .child(div().absolute().left(relative(1.0 / 3.0)).top_0().bottom_0().w(px(1.)).bg(line_c))
+                                            .child(div().absolute().left(relative(2.0 / 3.0)).top_0().bottom_0().w(px(1.)).bg(line_c))
+                                            // Edge drag strips
+                                            .child(self.crop_edge_handle(CropHandle::Top, "crop-e-t", true, false, cx))
+                                            .child(self.crop_edge_handle(CropHandle::Bottom, "crop-e-b", true, true, cx))
+                                            .child(self.crop_edge_handle(CropHandle::Left, "crop-e-l", false, false, cx))
+                                            .child(self.crop_edge_handle(CropHandle::Right, "crop-e-r", false, true, cx))
+                                            // 4 crisp M3E corner pill handles
+                                            .child(self.crop_corner_handle(t, CropHandle::TopLeft, "crop-c-tl", false, false, cx))
+                                            .child(self.crop_corner_handle(t, CropHandle::TopRight, "crop-c-tr", true, false, cx))
+                                            .child(self.crop_corner_handle(t, CropHandle::BottomLeft, "crop-c-bl", false, true, cx))
+                                            .child(self.crop_corner_handle(t, CropHandle::BottomRight, "crop-c-br", true, true, cx)),
+                                    )
                             })
                             .when(is_color_pick, |el| {
                                 el.when_some(self.color_pick_cursor, |el2, (cu, cv)| {
@@ -2375,77 +2466,37 @@ impl AteljeApp {
                                 .absolute()
                                 .top(px(14.))
                                 .right(px(14.))
-                                .h(px(32.))
-                                .px(px(13.))
+                                .h(px(34.))
+                                .px(px(14.))
                                 .rounded_full()
-                                .bg(t.overlay_dark())
+                                .bg(t.surface_high())
                                 .flex()
                                 .items_center()
-                                .gap(px(7.))
+                                .gap(px(8.))
                                 .child(
                                     div()
-                                        .w(px(7.))
-                                        .h(px(7.))
-                                        .rounded_full()
-                                        .bg(theme::hex(0x62C4D0)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(t.on_surface())
-                                        .child("Loading full res…"),
+                                        .text_size(px(14.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.on_surface_variant())
+                                        .child("Loading…"),
                                 ),
                         )
                     })
-                    // Floating bottom-right Rotate + Zoom pill
+                    // Clean bottom-right Zoom pill (rotation now lives right beside Horizon in Crop tab!)
                     .child(
                         div()
                             .absolute()
                             .right(px(14.))
                             .bottom(px(14.))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .h(px(42.))
+                            .h(px(44.))
                             .p(px(4.))
                             .rounded_full()
-                            .bg(t.surface_high())
+                            .bg(t.surface_low())
                             .shadow(theme::floating_shadow())
                             .flex()
                             .items_center()
                             .gap(px(2.))
-                            .child(
-                                div()
-                                    .id("stage-rot-ccw")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.rotate_darkroom_90(-1, cx);
-                                    }))
-                                    .cursor_pointer()
-                                    .w(px(34.))
-                                    .h(px(34.))
-                                    .rounded_full()
-                                    .hover(|s| s.bg(t.surface_highest()))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(icon("icons/rotate-ccw.svg", px(16.), t.on_surface())),
-                            )
-                            .child(
-                                div()
-                                    .id("stage-rot-cw")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.rotate_darkroom_90(1, cx);
-                                    }))
-                                    .cursor_pointer()
-                                    .w(px(34.))
-                                    .h(px(34.))
-                                    .rounded_full()
-                                    .hover(|s| s.bg(t.surface_highest()))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(icon("icons/rotate-cw.svg", px(16.), t.on_surface())),
-                            )
-                            .child(div().w(px(1.)).h(px(20.)).mx(px(3.)).bg(t.surface_highest()))
                             .child(
                                 div()
                                     .id("stage-zoom-out")
@@ -2453,14 +2504,14 @@ impl AteljeApp {
                                         this.adjust_darkroom_zoom(0.8, cx);
                                     }))
                                     .cursor_pointer()
-                                    .w(px(34.))
-                                    .h(px(34.))
+                                    .w(px(36.))
+                                    .h(px(36.))
                                     .rounded_full()
-                                    .hover(|s| s.bg(t.surface_highest()))
+                                    .hover(|s| s.bg(t.surface_high()))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(icon("icons/zoom-out.svg", px(16.), t.on_surface())),
+                                    .child(icon("icons/zoom-out.svg", px(18.), t.on_surface())),
                             )
                             .child(
                                 div()
@@ -2469,15 +2520,15 @@ impl AteljeApp {
                                         this.reset_darkroom_view(cx);
                                     }))
                                     .cursor_pointer()
-                                    .h(px(34.))
-                                    .px(px(11.))
+                                    .h(px(36.))
+                                    .px(px(12.))
                                     .rounded_full()
-                                    .hover(|s| s.bg(t.surface_highest()))
+                                    .hover(|s| s.bg(t.surface_high()))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.on_surface())
                                     .child(format!("{:.0}%", zoom * 100.0)),
                             )
@@ -2488,14 +2539,14 @@ impl AteljeApp {
                                         this.adjust_darkroom_zoom(1.25, cx);
                                     }))
                                     .cursor_pointer()
-                                    .w(px(34.))
-                                    .h(px(34.))
+                                    .w(px(36.))
+                                    .h(px(36.))
                                     .rounded_full()
-                                    .hover(|s| s.bg(t.surface_highest()))
+                                    .hover(|s| s.bg(t.surface_high()))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(icon("icons/zoom-in.svg", px(16.), t.on_surface())),
+                                    .child(icon("icons/zoom-in.svg", px(18.), t.on_surface())),
                             ),
                     )
                     .when(has_mask, |el| {
@@ -2746,6 +2797,132 @@ impl AteljeApp {
             .into_any_element()
     }
 
+    fn crop_corner_handle(
+        &self,
+        t: Theme,
+        handle: CropHandle,
+        id: &'static str,
+        right: bool,
+        bottom: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut h = div()
+            .id(id)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.begin_crop_drag(
+                        handle,
+                        f32::from(ev.position.x),
+                        f32::from(ev.position.y),
+                        cx,
+                    );
+                }),
+            )
+            .cursor_pointer()
+            .absolute()
+            .w(px(28.))
+            .h(px(28.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(14.))
+                    .h(px(14.))
+                    .rounded_full()
+                    .bg(t.primary())
+                    .border_2()
+                    .border_color(t.on_primary())
+                    .shadow(theme::floating_shadow()),
+            );
+        h = if right { h.right(px(-14.)) } else { h.left(px(-14.)) };
+        h = if bottom { h.bottom(px(-14.)) } else { h.top(px(-14.)) };
+        h
+    }
+
+    fn crop_edge_handle(
+        &self,
+        handle: CropHandle,
+        id: &'static str,
+        horizontal: bool,
+        end: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut e = div()
+            .id(id)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.begin_crop_drag(
+                        handle,
+                        f32::from(ev.position.x),
+                        f32::from(ev.position.y),
+                        cx,
+                    );
+                }),
+            )
+            .absolute();
+        if horizontal {
+            e = e.left(px(16.)).right(px(16.)).h(px(16.)).cursor_ns_resize();
+            if end {
+                e.bottom(px(-8.))
+            } else {
+                e.top(px(-8.))
+            }
+        } else {
+            e = e.top(px(16.)).bottom(px(16.)).w(px(16.)).cursor_ew_resize();
+            if end {
+                e.right(px(-8.))
+            } else {
+                e.left(px(-8.))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn m3e_toggle_btn(
+        &self,
+        t: Theme,
+        id: SharedString,
+        icon_path: &'static str,
+        label: String,
+        active: bool,
+        on_click: impl Fn(&mut Self, &ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .on_click(cx.listener(on_click))
+            .cursor_pointer()
+            .flex_1()
+            .h(px(44.))
+            .px(px(14.))
+            // Authentic M3E Expressive shape morph: squircle when unselected -> full pill when selected!
+            .rounded(px(if active { 22. } else { 14. }))
+            .bg(if active { t.primary() } else { t.surface_high() })
+            .hover(|s| if active { s.opacity(0.92) } else { s.bg(t.surface_highest()) })
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .child(icon(
+                if active { "icons/check.svg" } else { icon_path },
+                px(17.),
+                if active { t.on_primary() } else { t.on_surface_variant() },
+            ))
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if active { t.on_primary() } else { t.on_surface() })
+                    .truncate()
+                    .child(label),
+            )
+    }
+
     fn render_tone_panel(
         &self,
         t: Theme,
@@ -2755,84 +2932,98 @@ impl AteljeApp {
         let photo = &self.photos[photo_idx];
         let tone = &photo.recipe.tone;
         let has_mask = photo.recipe.active_mask.is_some();
-        let mask_on = self.mask_tool_active;
-        let has_edits = !photo.recipe.is_identity() || has_mask;
+        let mask_on = self.mask_tool_active || has_mask;
+        let auto_on = self.is_auto_fix_active(photo_idx);
+        let unblur_on = tone.detail > 5.0;
+        let denoise_on = tone.denoise > 5.0;
+        let doc_mode = photo.recipe.crop_doc.doc_scan;
+        let has_doc_issue = photo
+            .issues
+            .iter()
+            .any(|iss| matches!(iss.kind, atelje_core::IssueKind::DocumentScan));
+        let straighten_issue = photo.issues.iter().enumerate().find_map(|(i, iss)| {
+            if let atelje_core::IssueKind::Straighten { .. } = iss.kind {
+                Some((i, iss.label.clone(), self.is_issue_applied(photo_idx, i)))
+            } else {
+                None
+            }
+        });
 
         div()
+            .id("tone-panel-scroll")
             .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .when(!has_mask, |col| {
-                col.child(
-                    div()
-                        .id("tone-mask-tool-btn")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.mask_tool_active = !this.mask_tool_active;
-                            cx.notify();
-                        }))
-                        .cursor_pointer()
-                        .h(px(44.))
-                        .px(px(14.))
-                        .rounded(px(16.))
-                        .bg(if mask_on {
-                            t.primary()
-                        } else {
-                            t.surface_container()
-                        })
-                        .hover(|s| s.opacity(0.94))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(9.))
-                                .child(icon(
-                                    "icons/mask.svg",
-                                    px(17.),
-                                    if mask_on {
-                                        t.on_primary()
+            .gap(px(14.))
+            // Always-accessible local AI Studio actions (2×2 M3E shape-morphing toggle buttons)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(self.m3e_toggle_btn(
+                                t,
+                                "ai-auto-fix".into(),
+                                "icons/sparkles.svg",
+                                "Auto Fix".into(),
+                                auto_on,
+                                |this, _, _, cx| this.toggle_auto_fix(cx),
+                                cx,
+                            ))
+                            .child(self.m3e_toggle_btn(
+                                t,
+                                "ai-erase-select".into(),
+                                "icons/mask.svg",
+                                "Erase".into(),
+                                mask_on,
+                                |this, _, _, cx| {
+                                    if this
+                                        .darkroom_photo_idx
+                                        .and_then(|i| this.photos.get(i))
+                                        .is_some_and(|p| p.recipe.active_mask.is_some())
+                                    {
+                                        this.clear_active_mask(cx);
                                     } else {
-                                        theme::hex(0xB29BE8)
-                                    },
-                                ))
-                                .child(
-                                    div()
-                                        .text_size(px(15.))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(if mask_on {
-                                            t.on_primary()
-                                        } else {
-                                            t.on_surface()
-                                        })
-                                        .child("Select Object"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .h(px(24.))
-                                .px(px(8.))
-                                .rounded(px(8.))
-                                .bg(if mask_on {
-                                    theme::hex_alpha(0x000000, 0x24)
-                                } else {
-                                    t.surface_high()
-                                })
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(if mask_on {
-                                    t.on_primary()
-                                } else {
-                                    t.on_surface_variant()
-                                })
-                                .flex()
-                                .items_center()
-                                .child(if mask_on { "Click photo" } else { "M" }),
-                        ),
-                )
-            })
+                                        this.mask_tool_active = !this.mask_tool_active;
+                                        cx.notify();
+                                    }
+                                },
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(self.m3e_toggle_btn(
+                                t,
+                                "ai-unblur".into(),
+                                "icons/detail.svg",
+                                "Unblur".into(),
+                                unblur_on,
+                                |this, _, _, cx| this.toggle_ai_unblur(cx),
+                                cx,
+                            ))
+                            .child(self.m3e_toggle_btn(
+                                t,
+                                "ai-denoise".into(),
+                                "icons/denoise.svg",
+                                "Denoise".into(),
+                                denoise_on,
+                                |this, _, _, cx| this.toggle_ai_denoise(cx),
+                                cx,
+                            )),
+                    ),
+            )
+            // Subtle divider
+            .child(div().w_full().h(px(1.)).bg(t.surface_high()))
+            // Authentic M3E Sliders directly on Side Sheet (no nested cards!)
             .child(self.render_fader(
                 t,
                 FaderKind::Shadows,
@@ -2893,106 +3084,46 @@ impl AteljeApp {
                 tone.vibrance.abs() > 0.5,
                 cx,
             ))
-            .when(has_edits, |col| {
+            // Contextual detected actions (Straighten + both Color & B&W Scan Document)
+            .when(straighten_issue.is_some() || has_doc_issue, |col| {
+                col.child(div().w_full().h(px(1.)).bg(t.surface_high()))
+            })
+            .when_some(straighten_issue, |col, (idx, label, applied)| {
+                col.child(self.m3e_toggle_btn(
+                    t,
+                    SharedString::from(format!("assist-str-{idx}")),
+                    "icons/straighten.svg",
+                    label,
+                    applied,
+                    move |this, _, _, cx| this.apply_issue_fix(idx, cx),
+                    cx,
+                ))
+            })
+            .when(has_doc_issue, |col| {
                 col.child(
                     div()
-                        .id("tone-reset-all")
-                        .on_click(cx.listener(|this, _, _, cx| this.reset_all_edits(cx)))
-                        .cursor_pointer()
-                        .h(px(38.))
-                        .px(px(14.))
-                        .rounded_full()
-                        .bg(t.surface_low())
-                        .hover(|s| s.bg(t.surface_high()))
                         .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(7.))
-                        .child(icon("icons/reset.svg", px(15.), t.on_surface_variant()))
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(t.on_surface_variant())
-                                .child("Reset all adjustments"),
-                        ),
+                        .gap(px(8.))
+                        .child(self.m3e_toggle_btn(
+                            t,
+                            "assist-doc-color".into(),
+                            "icons/document.svg",
+                            "Scan Color".into(),
+                            doc_mode == DocScanMode::Color,
+                            |this, _, _, cx| this.toggle_doc_scan(DocScanMode::Color, cx),
+                            cx,
+                        ))
+                        .child(self.m3e_toggle_btn(
+                            t,
+                            "assist-doc-bw".into(),
+                            "icons/document.svg",
+                            "Scan B&W".into(),
+                            doc_mode == DocScanMode::BlackWhite,
+                            |this, _, _, cx| this.toggle_doc_scan(DocScanMode::BlackWhite, cx),
+                            cx,
+                        )),
                 )
             })
-            .child(div().flex_1())
-            .children(photo.issues.iter().enumerate().map(|(i, issue)| {
-                let applied = self.is_issue_applied(photo_idx, i);
-                let accent = match issue.kind {
-                    atelje_core::IssueKind::Straighten { .. } => 0xD8B888,
-                    atelje_core::IssueKind::LiftShadows { .. } => 0x7C9CE5,
-                    atelje_core::IssueKind::RecoverHighlights { .. } => 0xE8B86D,
-                    atelje_core::IssueKind::Dehaze { .. } => 0x62C4D0,
-                    atelje_core::IssueKind::Denoise { .. } => 0xB29BE8,
-                    atelje_core::IssueKind::SoftFocus => 0x72CE9C,
-                    atelje_core::IssueKind::DocumentScan => 0x6EC5D8,
-                };
-                let ico = if applied {
-                    "icons/check.svg"
-                } else {
-                    match issue.kind {
-                        atelje_core::IssueKind::Straighten { .. } => "icons/straighten.svg",
-                        atelje_core::IssueKind::DocumentScan => "icons/document.svg",
-                        _ => "icons/sparkles.svg",
-                    }
-                };
-                div()
-                    .id(SharedString::from(format!("assist-{i}")))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.apply_issue_fix(i, cx);
-                    }))
-                    .cursor_pointer()
-                    .h(px(44.))
-                    .px(px(14.))
-                    .rounded(px(16.))
-                    .bg(if applied {
-                        theme::hex_alpha(accent, 0x30)
-                    } else {
-                        t.surface_container()
-                    })
-                    .hover(|s| {
-                        if applied {
-                            s.bg(theme::hex_alpha(accent, 0x3D))
-                        } else {
-                            s.bg(t.surface_high())
-                        }
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(9.))
-                            .child(icon(ico, px(16.), theme::hex(accent)))
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(t.on_surface())
-                                    .child(issue.label.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(if applied {
-                                theme::hex(accent)
-                            } else {
-                                t.on_surface_variant()
-                            })
-                            .child(if applied {
-                                "Applied".into()
-                            } else {
-                                issue.detail.clone()
-                            }),
-                    )
-            }))
     }
 
     fn render_color_pick_panel(
@@ -3011,7 +3142,7 @@ impl AteljeApp {
             .flex_1()
             .flex()
             .flex_col()
-            .gap(px(9.))
+            .gap(px(16.))
             .child(self.render_fader(
                 t,
                 FaderKind::ColorRadius,
@@ -3032,23 +3163,12 @@ impl AteljeApp {
                 active,
                 cx,
             ))
-            .child(
-                div()
-                    .text_size(px(14.))
-                    .text_color(t.on_surface_variant())
-                    .px(px(4.))
-                    .child(if active {
-                        "Picked colors stay vivid; rest is B&W."
-                    } else {
-                        "Click photo to sample average color in radius."
-                    }),
-            )
             .when(active, |col| {
                 col.child(
                     div()
                         .flex()
                         .flex_wrap()
-                        .gap(px(7.))
+                        .gap(px(8.))
                         .children(colors.into_iter().enumerate().map(|(i, c)| {
                             div()
                                 .id(SharedString::from(format!("picked-c-{i}")))
@@ -3061,14 +3181,14 @@ impl AteljeApp {
                                     this.schedule_darkroom_render(cx);
                                 }))
                                 .cursor_pointer()
-                                .h(px(36.))
+                                .h(px(38.))
                                 .px(px(12.))
                                 .rounded_full()
-                                .bg(t.surface_container())
-                                .hover(|s| s.bg(t.surface_high()))
+                                .bg(t.surface_high())
+                                .hover(|s| s.bg(t.surface_highest()))
                                 .flex()
                                 .items_center()
-                                .gap(px(7.))
+                                .gap(px(8.))
                                 .child(
                                     div()
                                         .w(px(18.))
@@ -3076,7 +3196,7 @@ impl AteljeApp {
                                         .rounded_full()
                                         .bg(theme::hex(c.to_u32())),
                                 )
-                                .child(icon("icons/x.svg", px(13.), t.on_surface_variant()))
+                                .child(icon("icons/x.svg", px(14.), t.on_surface_variant()))
                         })),
                 )
                 .child(
@@ -3091,17 +3211,17 @@ impl AteljeApp {
                             this.schedule_darkroom_render(cx);
                         }))
                         .cursor_pointer()
-                        .h(px(40.))
-                        .px(px(14.))
+                        .h(px(44.))
+                        .px(px(18.))
                         .rounded_full()
                         .bg(t.error_container())
                         .text_color(t.on_error_container())
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child("Clear picked colors"),
+                        .child("Clear"),
                 )
             })
     }
@@ -3131,7 +3251,7 @@ impl AteljeApp {
             .min_h_0()
             .flex()
             .flex_col()
-            .gap(px(9.))
+            .gap(px(14.))
             .child(
                 div()
                     .id("double-exp-blend")
@@ -3142,10 +3262,10 @@ impl AteljeApp {
                     }))
                     .cursor_pointer()
                     .h(px(46.))
-                    .px(px(14.))
+                    .px(px(16.))
                     .rounded(px(16.))
-                    .bg(t.surface_container())
-                    .hover(|s| s.bg(t.surface_high()))
+                    .bg(t.surface_high())
+                    .hover(|s| s.bg(t.surface_highest()))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -3154,20 +3274,20 @@ impl AteljeApp {
                             .flex()
                             .items_center()
                             .gap(px(9.))
-                            .child(icon("icons/blend.svg", px(17.), theme::hex(0xE0A27A)))
+                            .child(icon("icons/blend.svg", px(18.), t.on_surface_variant()))
                             .child(
                                 div()
-                                    .text_size(px(15.))
-                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.on_surface())
                                     .child("Blend"),
                             ),
                     )
                     .child(
                         div()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme::hex(0xE0A27A))
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.primary())
                             .child(blend_label),
                     ),
             )
@@ -3190,17 +3310,17 @@ impl AteljeApp {
                             this.schedule_darkroom_render(cx);
                         }))
                         .cursor_pointer()
-                        .h(px(40.))
-                        .px(px(14.))
+                        .h(px(44.))
+                        .px(px(18.))
                         .rounded_full()
                         .bg(t.error_container())
                         .text_color(t.on_error_container())
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child("Clear second exposure"),
+                        .child("Clear"),
                 )
             })
             .child(
@@ -3223,6 +3343,7 @@ impl AteljeApp {
                                 let selected = de.overlay_path.as_ref() == Some(&p.path);
                                 let p_path = p.path.clone();
                                 let thumb = self.thumbs.get(&idx).cloned();
+                                // Concentric M3E media selection: outer r=18 = inner r=15 + pad 3, plus ✓ badge!
                                 let mut item = div()
                                     .id(SharedString::from(format!("de-pick-{idx}")))
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -3231,18 +3352,38 @@ impl AteljeApp {
                                         this.schedule_darkroom_render(cx);
                                     }))
                                     .cursor_pointer()
-                                    .w(px(89.))
-                                    .h(px(89.))
-                                    .rounded(px(15.))
-                                    .overflow_hidden()
-                                    .bg(t.surface_high())
-                                    .when(selected, |el| el.border_2().border_color(t.primary()));
+                                    .relative()
+                                    .w(px(94.))
+                                    .h(px(94.))
+                                    .rounded(px(18.))
+                                    .p(px(if selected { 3. } else { 0. }))
+                                    .bg(if selected {
+                                        t.primary()
+                                    } else {
+                                        t.surface_high()
+                                    });
                                 if let Some(im) = thumb {
                                     item = item.child(
                                         img(im)
                                             .size_full()
-                                            .rounded(px(15.))
+                                            .rounded(px(if selected { 15. } else { 18. }))
                                             .object_fit(ObjectFit::Cover),
+                                    );
+                                }
+                                if selected {
+                                    item = item.child(
+                                        div()
+                                            .absolute()
+                                            .top(px(7.))
+                                            .right(px(7.))
+                                            .w(px(24.))
+                                            .h(px(24.))
+                                            .rounded_full()
+                                            .bg(t.primary())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icon("icons/check.svg", px(14.), t.on_primary())),
                                     );
                                 }
                                 item
@@ -3260,125 +3401,225 @@ impl AteljeApp {
         let cd = &self.photos[photo_idx].recipe.crop_doc;
         let rot = cd.rotation_deg;
         let doc_mode = cd.doc_scan;
+        let has_crop = cd.has_crop();
+
+        let ratios: [(&str, Option<f32>); 5] = [
+            ("Free", None),
+            ("1:1", Some(1.0)),
+            ("4:3", Some(4.0 / 3.0)),
+            ("3:2", Some(1.5)),
+            ("16:9", Some(16.0 / 9.0)),
+        ];
 
         div()
             .flex_1()
             .flex()
             .flex_col()
-            .gap(px(9.))
+            .gap(px(18.))
+            // 1. Crop aspect presets
             .child(
                 div()
                     .flex()
-                    .gap(px(8.))
+                    .flex_col()
+                    .gap(px(10.))
                     .child(
                         div()
-                            .id("crop-rot-left")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.rotate_darkroom_90(-1, cx);
-                            }))
-                            .cursor_pointer()
-                            .flex_1()
-                            .h(px(44.))
-                            .rounded(px(16.))
-                            .bg(t.surface_container())
-                            .hover(|s| s.bg(t.surface_high()))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .gap(px(8.))
-                            .child(icon("icons/rotate-ccw.svg", px(17.), t.on_surface()))
+                            .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.on_surface())
-                                    .child("90° L"),
-                            ),
+                                    .child("Crop"),
+                            )
+                            .when(has_crop, |row| {
+                                row.child(
+                                    div()
+                                        .id("crop-reset-btn")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_crop_aspect(None, cx);
+                                        }))
+                                        .cursor_pointer()
+                                        .w(px(30.))
+                                        .h(px(30.))
+                                        .rounded_full()
+                                        .hover(|s| s.bg(t.surface_high()))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(icon(
+                                            "icons/reset.svg",
+                                            px(16.),
+                                            t.on_surface_variant(),
+                                        )),
+                                )
+                            }),
                     )
                     .child(
                         div()
-                            .id("crop-rot-right")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.rotate_darkroom_90(1, cx);
-                            }))
-                            .cursor_pointer()
-                            .flex_1()
-                            .h(px(44.))
-                            .rounded(px(16.))
-                            .bg(t.surface_container())
-                            .hover(|s| s.bg(t.surface_high()))
                             .flex()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(8.))
-                            .child(icon("icons/rotate-cw.svg", px(17.), t.on_surface()))
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(t.on_surface())
-                                    .child("90° R"),
-                            ),
-                    ),
-            )
-            .child(self.render_fader(
-                t,
-                FaderKind::Rotation,
-                "icons/straighten.svg",
-                "Horizon",
-                format!("{:+.1}°", rot),
-                (rot + 15.0) / 30.0,
-                rot.abs() >= 0.05,
-                cx,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(4.))
-                    .children(
-                        [DocScanMode::Off, DocScanMode::Color, DocScanMode::BlackWhite]
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, m)| {
-                                let on = doc_mode == m;
+                            .gap(px(4.))
+                            .children(ratios.into_iter().enumerate().map(|(i, (lbl, r))| {
+                                let on = r.is_none() && !has_crop;
                                 let mut b = div()
-                                    .id(SharedString::from(format!("doc-{m:?}")))
+                                    .id(SharedString::from(format!("crop-ratio-{i}")))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.photos[photo_idx].recipe.crop_doc.doc_scan = m;
-                                        this.schedule_darkroom_render(cx);
+                                        this.set_crop_aspect(r, cx);
                                     }))
                                     .cursor_pointer()
                                     .flex_1()
-                                    .h(px(44.))
+                                    .h(px(42.))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .text_size(px(14.))
-                                    .font_weight(FontWeight::BOLD);
+                                    .font_weight(FontWeight::SEMIBOLD);
                                 b = if on {
                                     b.rounded_full()
                                         .bg(t.primary())
                                         .text_color(t.on_primary())
                                 } else {
                                     let e = b
-                                        .bg(t.surface_low())
-                                        .hover(|s| s.bg(t.surface_high()))
+                                        .bg(t.surface_high())
+                                        .hover(|s| s.bg(t.surface_highest()))
                                         .text_color(t.on_surface_variant());
                                     if i == 0 {
-                                        e.rounded_l(px(20.)).rounded_r(px(9.))
-                                    } else if i == 2 {
-                                        e.rounded_l(px(9.)).rounded_r(px(20.))
+                                        e.rounded_l(px(21.)).rounded_r(px(8.))
+                                    } else if i == 4 {
+                                        e.rounded_l(px(8.)).rounded_r(px(21.))
                                     } else {
-                                        e.rounded(px(9.))
+                                        e.rounded(px(8.))
                                     }
                                 };
-                                b.child(m.label())
-                            }),
+                                b.child(lbl)
+                            })),
+                    ),
+            )
+            .child(div().w_full().h(px(1.)).bg(t.surface_high()))
+            // 2. Horizon + 90° L / 90° R together in one cohesive Rotate group!
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(self.render_fader(
+                        t,
+                        FaderKind::Rotation,
+                        "icons/straighten.svg",
+                        "Horizon",
+                        format!("{:+.1}°", rot),
+                        (rot + 15.0) / 30.0,
+                        rot.abs() >= 0.05,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .id("crop-rot-left")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.rotate_darkroom_90(-1, cx);
+                                    }))
+                                    .cursor_pointer()
+                                    .flex_1()
+                                    .h(px(44.))
+                                    .rounded_l_full()
+                                    .rounded_r(px(8.))
+                                    .bg(t.surface_high())
+                                    .hover(|s| s.bg(t.surface_highest()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(8.))
+                                    .child(icon("icons/rotate-ccw.svg", px(18.), t.on_surface()))
+                                    .child(
+                                        div()
+                                            .text_size(px(15.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.on_surface())
+                                            .child("90° L"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("crop-rot-right")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.rotate_darkroom_90(1, cx);
+                                    }))
+                                    .cursor_pointer()
+                                    .flex_1()
+                                    .h(px(44.))
+                                    .rounded_l(px(8.))
+                                    .rounded_r_full()
+                                    .bg(t.surface_high())
+                                    .hover(|s| s.bg(t.surface_highest()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(8.))
+                                    .child(icon("icons/rotate-cw.svg", px(18.), t.on_surface()))
+                                    .child(
+                                        div()
+                                            .text_size(px(15.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.on_surface())
+                                            .child("90° R"),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(div().w_full().h(px(1.)).bg(t.surface_high()))
+            // 3. Document Scan: clean 2-option M3E connected toggle (Color | B&W, click active to turn off)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon("icons/document.svg", px(18.), t.on_surface_variant()))
+                            .child(
+                                div()
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.on_surface())
+                                    .child("Scan Document"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(self.m3e_toggle_btn(
+                                t,
+                                "doc-Color".into(),
+                                "icons/document.svg",
+                                "Color".into(),
+                                doc_mode == DocScanMode::Color,
+                                |this, _, _, cx| this.toggle_doc_scan(DocScanMode::Color, cx),
+                                cx,
+                            ))
+                            .child(self.m3e_toggle_btn(
+                                t,
+                                "doc-BlackWhite".into(),
+                                "icons/document.svg",
+                                "B&W".into(),
+                                doc_mode == DocScanMode::BlackWhite,
+                                |this, _, _, cx| this.toggle_doc_scan(DocScanMode::BlackWhite, cx),
+                                cx,
+                            )),
                     ),
             )
     }
 
-    // === REIMAGINED SEMANTIC COLORED BIPOLAR M3E FADER WITH INLINE ↺ RESET ===
+    // === AUTHENTIC MATERIAL 3 EXPRESSIVE SLIDER (THEME-NATIVE, NO NESTED CARD, NO NESTED CIRCLE) ===
     #[allow(clippy::too_many_arguments)]
     fn render_fader(
         &self,
@@ -3392,19 +3633,9 @@ impl AteljeApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let pct = norm.clamp(0.0, 1.0);
-        let fader_w = 284.0f32;
-        let accent = fader_accent_rgb(kind);
+        let track_origin_x = 32.0f32; // 14px window padding + 18px Side Sheet padding
+        let track_w = 300.0f32; // 336px Side Sheet - 36px horizontal padding
         let bipolar = is_bipolar_fader(kind);
-        let fill_color = if active {
-            theme::hex_alpha(accent, 0x3D)
-        } else {
-            t.surface_high()
-        };
-        let thumb_bar_color = if active {
-            theme::hex(accent)
-        } else {
-            theme::hex_alpha(accent, 0x70)
-        };
 
         let (fill_left, fill_w) = if bipolar {
             if pct >= 0.5 {
@@ -3415,15 +3646,14 @@ impl AteljeApp {
         } else {
             (0.0, pct)
         };
+        let handle_x = (pct * track_w - 5.0).clamp(0.0, track_w - 10.0);
 
         div()
             .id(SharedString::from(format!("fader-{kind:?}")))
-            .relative()
-            .h(px(48.))
             .w_full()
-            .rounded(px(16.))
-            .bg(t.surface_low())
-            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
             .cursor_ew_resize()
             .on_mouse_down(
                 MouseButton::Left,
@@ -3433,59 +3663,15 @@ impl AteljeApp {
                         return;
                     }
                     this.dragging_fader = Some(kind);
-                    let x = (f32::from(ev.position.x) - 14.0).clamp(0.0, fader_w);
-                    this.set_fader_normalized(kind, x / fader_w, true, cx);
+                    let x = (f32::from(ev.position.x) - track_origin_x).clamp(0.0, track_w);
+                    this.set_fader_normalized(kind, x / track_w, true, cx);
                 }),
             )
-            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                if this.dragging_fader == Some(kind) {
-                    let x = (f32::from(ev.position.x) - 14.0).clamp(0.0, fader_w);
-                    this.set_fader_normalized(kind, x / fader_w, false, cx);
-                }
-            }))
-            // Semantic pastel fill bar (center-outward for bipolar, left-to-right for unipolar)
-            .when(fill_w > 0.004, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left(relative(fill_left))
-                        .w(relative(fill_w))
-                        .bg(fill_color),
-                )
-            })
-            // Crisp vertical center-zero notch on bipolar faders
-            .when(bipolar, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .top(px(10.))
-                        .bottom(px(10.))
-                        .left(relative(0.5))
-                        .w(px(1.5))
-                        .rounded_full()
-                        .bg(theme::hex_alpha(0xFFFFFF, 0x26)),
-                )
-            })
-            // Sleek bottom semantic accent rail along the filled region (never overlaps label text!)
-            .when(active && fill_w > 0.004, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .bottom_0()
-                        .left(relative(fill_left))
-                        .w(relative(fill_w))
-                        .h(px(3.))
-                        .bg(thumb_bar_color),
-                )
-            })
-            // Foreground label, semantic icon badge, numeric value & inline ↺ reset button
+            // Top label + value + borderless transparent M3E standard icon button ↺
             .child(
                 div()
-                    .relative()
-                    .size_full()
-                    .px(px(12.))
+                    .w_full()
+                    .h(px(26.))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -3494,21 +3680,19 @@ impl AteljeApp {
                             .flex()
                             .items_center()
                             .gap(px(9.))
+                            .child(icon(
+                                icon_path,
+                                px(18.),
+                                if active {
+                                    t.primary()
+                                } else {
+                                    t.on_surface_variant()
+                                },
+                            ))
                             .child(
                                 div()
-                                    .w(px(26.))
-                                    .h(px(26.))
-                                    .rounded(px(8.))
-                                    .bg(theme::hex_alpha(accent, if active { 0x38 } else { 0x1E }))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(icon(icon_path, px(15.), theme::hex(accent))),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(15.))
-                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.on_surface())
                                     .child(label),
                             ),
@@ -3517,13 +3701,13 @@ impl AteljeApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.))
+                            .gap(px(4.))
                             .child(
                                 div()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(if active {
-                                        theme::hex(accent)
+                                        t.primary()
                                     } else {
                                         t.on_surface_variant()
                                     })
@@ -3540,21 +3724,92 @@ impl AteljeApp {
                                             this.reset_fader(kind, cx);
                                         }))
                                         .cursor_pointer()
-                                        .w(px(24.))
-                                        .h(px(24.))
+                                        .w(px(26.))
+                                        .h(px(26.))
                                         .rounded_full()
-                                        .bg(theme::hex_alpha(0x000000, 0x28))
-                                        .hover(|s| s.bg(theme::hex_alpha(0x000000, 0x45)))
+                                        .hover(|s| s.bg(t.surface_high()))
                                         .flex()
                                         .items_center()
                                         .justify_center()
                                         .child(icon(
                                             "icons/reset.svg",
-                                            px(13.),
-                                            t.on_surface(),
+                                            px(15.),
+                                            t.on_surface_variant(),
                                         )),
                                 )
                             }),
+                    ),
+            )
+            // Real Material 3 Expressive slider track + tall vertical pill handle
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(26.))
+                    .flex()
+                    .items_center()
+                    // Inactive M3E pill track
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(14.))
+                            .rounded_full()
+                            .bg(t.surface_high()),
+                    )
+                    // Active theme-primary rounded pill segment
+                    .when(fill_w > 0.004, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(6.))
+                                .left(relative(fill_left))
+                                .w(relative(fill_w))
+                                .h(px(14.))
+                                .rounded_full()
+                                .bg(if active {
+                                    t.primary()
+                                } else {
+                                    t.surface_highest()
+                                }),
+                        )
+                    })
+                    // M3E center stop-indicator dot on bipolar sliders
+                    .when(bipolar, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(11.))
+                                .left(px(track_w * 0.5 - 2.0))
+                                .w(px(4.))
+                                .h(px(4.))
+                                .rounded_full()
+                                .bg(t.surface_low()),
+                        )
+                    })
+                    // Signature M3E vertical pill handle with crisp surface_low gap
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left(px(handle_x))
+                            .w(px(10.))
+                            .h(px(26.))
+                            .rounded_full()
+                            .bg(t.surface_low())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .w(px(4.))
+                                    .h(px(24.))
+                                    .rounded_full()
+                                    .bg(if active {
+                                        t.primary()
+                                    } else {
+                                        t.on_surface_variant()
+                                    }),
+                            ),
                     ),
             )
     }
@@ -3866,10 +4121,10 @@ impl AteljeApp {
                     .on_mouse_move(|_, _, cx| cx.stop_propagation())
                     .on_scroll(|_, _, cx| cx.stop_propagation())
                     .absolute()
-                    .top(px(62.))
+                    .top(px(68.))
                     .left(px(16.))
-                    .w(px(560.))
-                    .p(px(18.))
+                    .w(px(600.))
+                    .p(px(20.))
                     .rounded(px(26.))
                     .bg(t.surface_low())
                     .shadow(theme::dialog_shadow())
@@ -4158,7 +4413,7 @@ impl AteljeApp {
             )
     }
 
-    // === SETTINGS MODAL (INPUT-OCCLUDED, COLORED ICON SECTIONS, SWATCHES, KEYCAPS) ===
+    // === AUTHENTIC MATERIAL 3 EXPRESSIVE SETTINGS DIALOG (ZERO RAINBOW SLOP, ZERO NESTED CARDS) ===
     fn render_settings_modal(&self, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("settings-backdrop")
@@ -4186,15 +4441,15 @@ impl AteljeApp {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_move(|_, _, cx| cx.stop_propagation())
                     .on_scroll(|_, _, cx| cx.stop_propagation())
-                    .w(px(640.))
-                    .p(px(26.))
+                    .w(px(620.))
+                    .p(px(28.))
                     .rounded(px(28.))
                     .bg(t.surface_low())
                     .shadow(theme::dialog_shadow())
                     .flex()
                     .flex_col()
-                    .gap(px(20.))
-                    // Modal title bar
+                    .gap(px(22.))
+                    // Header
                     .child(
                         div()
                             .flex()
@@ -4202,31 +4457,10 @@ impl AteljeApp {
                             .justify_between()
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(12.))
-                                    .child(
-                                        div()
-                                            .w(px(38.))
-                                            .h(px(38.))
-                                            .rounded(px(12.))
-                                            .bg(t.surface_high())
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(icon(
-                                                "icons/settings.svg",
-                                                px(20.),
-                                                t.on_surface(),
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(22.))
-                                            .font_weight(FontWeight::EXTRA_BOLD)
-                                            .text_color(t.on_surface())
-                                            .child("Settings"),
-                                    ),
+                                    .text_size(px(24.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.on_surface())
+                                    .child("Settings"),
                             )
                             .child(
                                 div()
@@ -4236,26 +4470,22 @@ impl AteljeApp {
                                         cx.notify();
                                     }))
                                     .cursor_pointer()
-                                    .w(px(38.))
-                                    .h(px(38.))
+                                    .w(px(40.))
+                                    .h(px(40.))
                                     .rounded_full()
-                                    .bg(t.surface_high())
-                                    .hover(|s| s.bg(t.surface_highest()))
+                                    .hover(|s| s.bg(t.surface_high()))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(icon("icons/x.svg", px(16.), t.on_surface())),
+                                    .child(icon("icons/x.svg", px(18.), t.on_surface_variant())),
                             ),
                     )
-                    // Section 1: GPU Memory (Mint/Teal accent)
+                    // 1. GPU Memory (M3E Connected Button Group)
                     .child(
                         div()
-                            .p(px(14.))
-                            .rounded(px(20.))
-                            .bg(t.surface_container())
                             .flex()
                             .flex_col()
-                            .gap(px(11.))
+                            .gap(px(10.))
                             .child(
                                 div()
                                     .flex()
@@ -4265,41 +4495,25 @@ impl AteljeApp {
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(10.))
+                                            .gap(px(9.))
+                                            .child(icon(
+                                                "icons/gpu.svg",
+                                                px(18.),
+                                                t.on_surface_variant(),
+                                            ))
                                             .child(
                                                 div()
-                                                    .w(px(30.))
-                                                    .h(px(30.))
-                                                    .rounded(px(9.))
-                                                    .bg(theme::hex_alpha(0x72CE9C, 0x26))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(icon(
-                                                        "icons/gpu.svg",
-                                                        px(16.),
-                                                        theme::hex(0x72CE9C),
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(15.))
-                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_size(px(16.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(t.on_surface())
                                                     .child("GPU Memory"),
                                             ),
                                     )
                                     .child(
                                         div()
-                                            .h(px(28.))
-                                            .px(px(11.))
-                                            .rounded_full()
-                                            .bg(theme::hex_alpha(0x72CE9C, 0x22))
-                                            .text_size(px(13.))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(theme::hex(0x72CE9C))
-                                            .flex()
-                                            .items_center()
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.on_surface_variant())
                                             .child(format!(
                                                 "{} ({:.0} GB)",
                                                 self.gpu.name, self.gpu.vram_gb
@@ -4307,92 +4521,88 @@ impl AteljeApp {
                                     ),
                             )
                             .child(
-                                div().flex().gap(px(8.)).children(
+                                div().flex().gap(px(3.)).children(
                                     [VramProfile::Lazy, VramProfile::Hybrid, VramProfile::Speed]
                                         .into_iter()
-                                        .map(|p| {
+                                        .enumerate()
+                                        .map(|(i, p)| {
                                             let on = self.config.vram_profile == p;
-                                            div()
+                                            let mut b = div()
                                                 .id(SharedString::from(format!("vram-{p:?}")))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.set_vram_profile(p, cx);
                                                 }))
                                                 .cursor_pointer()
                                                 .flex_1()
-                                                .h(px(42.))
-                                                .rounded(px(if on { 21. } else { 13. }))
-                                                .bg(if on {
-                                                    theme::hex_alpha(0x72CE9C, 0x36)
-                                                } else {
-                                                    t.surface_high()
-                                                })
-                                                .hover(|s| {
-                                                    if on {
-                                                        s
-                                                    } else {
-                                                        s.bg(t.surface_highest())
-                                                    }
-                                                })
-                                                .text_color(if on {
-                                                    theme::hex(0x9EEBC0)
-                                                } else {
-                                                    t.on_surface_variant()
-                                                })
-                                                .text_size(px(14.))
-                                                .font_weight(FontWeight::BOLD)
+                                                .h(px(44.))
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .child(p.label())
+                                                .gap(px(7.))
+                                                .text_size(px(15.))
+                                                .font_weight(FontWeight::SEMIBOLD);
+                                            b = if on {
+                                                b.rounded_full()
+                                                    .bg(t.primary())
+                                                    .text_color(t.on_primary())
+                                            } else {
+                                                let e = b
+                                                    .bg(t.surface_high())
+                                                    .hover(|s| s.bg(t.surface_highest()))
+                                                    .text_color(t.on_surface_variant());
+                                                if i == 0 {
+                                                    e.rounded_l(px(22.)).rounded_r(px(8.))
+                                                } else if i == 2 {
+                                                    e.rounded_l(px(8.)).rounded_r(px(22.))
+                                                } else {
+                                                    e.rounded(px(8.))
+                                                }
+                                            };
+                                            b.when(on, |el| {
+                                                el.child(icon(
+                                                    "icons/check.svg",
+                                                    px(16.),
+                                                    t.on_primary(),
+                                                ))
+                                            })
+                                            .child(p.label())
                                         }),
                                 ),
                             )
                             .child(
                                 div()
-                                    .text_size(px(13.))
+                                    .text_size(px(14.))
                                     .text_color(t.on_surface_variant())
                                     .child(self.config.vram_profile.description()),
                             ),
                     )
-                    // Section 2: Theme (Lavender accent + live dual color swatches)
+                    .child(div().w_full().h(px(1.)).bg(t.surface_high()))
+                    // 2. Theme (Material You circular palette bubbles!)
                     .child(
                         div()
-                            .p(px(14.))
-                            .rounded(px(20.))
-                            .bg(t.surface_container())
                             .flex()
                             .flex_col()
-                            .gap(px(11.))
+                            .gap(px(12.))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(10.))
+                                    .gap(px(9.))
+                                    .child(icon(
+                                        "icons/palette.svg",
+                                        px(18.),
+                                        t.on_surface_variant(),
+                                    ))
                                     .child(
                                         div()
-                                            .w(px(30.))
-                                            .h(px(30.))
-                                            .rounded(px(9.))
-                                            .bg(theme::hex_alpha(0xB29BE8, 0x26))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(icon(
-                                                "icons/palette.svg",
-                                                px(16.),
-                                                theme::hex(0xB29BE8),
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(15.))
-                                            .font_weight(FontWeight::BOLD)
+                                            .text_size(px(16.))
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.on_surface())
                                             .child("Theme"),
                                     ),
                             )
                             .child(
-                                div().flex().gap(px(7.)).children(
+                                div().flex().justify_between().gap(px(8.)).children(
                                     [
                                         ThemeMode::MonoChalk,
                                         ThemeMode::RoseSilk,
@@ -4411,51 +4621,56 @@ impl AteljeApp {
                                             }))
                                             .cursor_pointer()
                                             .flex_1()
-                                            .py(px(10.))
-                                            .px(px(6.))
-                                            .rounded(px(if on { 18. } else { 13. }))
-                                            .bg(if on {
-                                                t.primary_container()
-                                            } else {
-                                                t.surface_high()
-                                            })
-                                            .hover(|s| {
-                                                if on {
-                                                    s
-                                                } else {
-                                                    s.bg(t.surface_highest())
-                                                }
-                                            })
+                                            .py(px(8.))
+                                            .rounded(px(16.))
+                                            .hover(|s| s.bg(t.surface_container()))
                                             .flex()
                                             .flex_col()
                                             .items_center()
-                                            .gap(px(7.))
+                                            .gap(px(8.))
                                             .child(
                                                 div()
-                                                    .w(px(28.))
-                                                    .h(px(16.))
+                                                    .w(px(46.))
+                                                    .h(px(46.))
                                                     .rounded_full()
                                                     .bg(theme::hex(bg_sw))
-                                                    .border_1()
-                                                    .border_color(theme::hex_alpha(0xFFFFFF, 0x24))
+                                                    .border_2()
+                                                    .border_color(if on {
+                                                        t.primary()
+                                                    } else {
+                                                        t.surface_highest()
+                                                    })
                                                     .flex()
                                                     .items_center()
-                                                    .justify_end()
-                                                    .pr(px(3.))
+                                                    .justify_center()
                                                     .child(
                                                         div()
-                                                            .w(px(10.))
-                                                            .h(px(10.))
+                                                            .w(px(24.))
+                                                            .h(px(24.))
                                                             .rounded_full()
-                                                            .bg(theme::hex(fg_sw)),
+                                                            .bg(theme::hex(fg_sw))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .when(on, |c| {
+                                                                c.child(icon(
+                                                                    "icons/check.svg",
+                                                                    px(14.),
+                                                                    theme::hex(bg_sw),
+                                                                ))
+                                                            }),
                                                     ),
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(px(12.))
-                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_size(px(14.))
+                                                    .font_weight(if on {
+                                                        FontWeight::BOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
                                                     .text_color(if on {
-                                                        t.on_primary_container()
+                                                        t.on_surface()
                                                     } else {
                                                         t.on_surface_variant()
                                                     })
@@ -4465,17 +4680,15 @@ impl AteljeApp {
                                 ),
                             ),
                     )
-                    // Section 3 & 4 side-by-side: Hotkeys (Amber + keycaps) & Window Controls (Sky blue)
+                    .child(div().w_full().h(px(1.)).bg(t.surface_high()))
+                    // 3 & 4: Hotkeys & Window Controls (clean M3E Connected Button Groups)
                     .child(
                         div()
                             .flex()
-                            .gap(px(12.))
+                            .gap(px(20.))
                             .child(
                                 div()
                                     .flex_1()
-                                    .p(px(14.))
-                                    .rounded(px(20.))
-                                    .bg(t.surface_container())
                                     .flex()
                                     .flex_col()
                                     .gap(px(10.))
@@ -4483,86 +4696,59 @@ impl AteljeApp {
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(9.))
+                                            .gap(px(8.))
+                                            .child(icon(
+                                                "icons/keyboard.svg",
+                                                px(17.),
+                                                t.on_surface_variant(),
+                                            ))
                                             .child(
                                                 div()
-                                                    .w(px(28.))
-                                                    .h(px(28.))
-                                                    .rounded(px(8.))
-                                                    .bg(theme::hex_alpha(0xE8B86D, 0x26))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(icon(
-                                                        "icons/keyboard.svg",
-                                                        px(15.),
-                                                        theme::hex(0xE8B86D),
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(14.))
-                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_size(px(16.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(t.on_surface())
                                                     .child("Hotkeys"),
                                             ),
                                     )
                                     .child(
-                                        div().flex().gap(px(6.)).children(
+                                        div().flex().gap(px(3.)).children(
                                             [
-                                                (HotkeyPreset::Asdf, ["A", "S", "D", "F"]),
-                                                (HotkeyPreset::Arrows, ["←", "↓", "↑", "→"]),
+                                                (HotkeyPreset::Asdf, "A S D F"),
+                                                (HotkeyPreset::Arrows, "← ↓ ↑ →"),
                                             ]
                                             .into_iter()
-                                            .map(|(preset, keys)| {
+                                            .enumerate()
+                                            .map(|(i, (preset, label))| {
                                                 let on = self.config.hotkeys.preset == preset;
-                                                div()
+                                                let mut b = div()
                                                     .id(SharedString::from(format!("hk-{preset:?}")))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.set_hotkey_preset(preset, cx);
                                                     }))
                                                     .cursor_pointer()
                                                     .flex_1()
-                                                    .py(px(9.))
-                                                    .rounded(px(if on { 16. } else { 12. }))
-                                                    .bg(if on {
-                                                        theme::hex_alpha(0xE8B86D, 0x2C)
-                                                    } else {
-                                                        t.surface_high()
-                                                    })
-                                                    .hover(|s| {
-                                                        if on {
-                                                            s
-                                                        } else {
-                                                            s.bg(t.surface_highest())
-                                                        }
-                                                    })
+                                                    .h(px(44.))
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .gap(px(4.))
-                                                    .children(keys.into_iter().map(|k| {
-                                                        div()
-                                                            .w(px(24.))
-                                                            .h(px(24.))
-                                                            .rounded(px(7.))
-                                                            .bg(if on {
-                                                                theme::hex_alpha(0xE8B86D, 0x35)
-                                                            } else {
-                                                                t.surface_low()
-                                                            })
-                                                            .text_size(px(12.))
-                                                            .font_weight(FontWeight::EXTRA_BOLD)
-                                                            .text_color(if on {
-                                                                theme::hex(0xF5D29A)
-                                                            } else {
-                                                                t.on_surface_variant()
-                                                            })
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .child(k)
-                                                    }))
+                                                    .text_size(px(15.))
+                                                    .font_weight(FontWeight::SEMIBOLD);
+                                                b = if on {
+                                                    b.rounded_full()
+                                                        .bg(t.primary())
+                                                        .text_color(t.on_primary())
+                                                } else {
+                                                    let e = b
+                                                        .bg(t.surface_high())
+                                                        .hover(|s| s.bg(t.surface_highest()))
+                                                        .text_color(t.on_surface_variant());
+                                                    if i == 0 {
+                                                        e.rounded_l(px(22.)).rounded_r(px(8.))
+                                                    } else {
+                                                        e.rounded_l(px(8.)).rounded_r(px(22.))
+                                                    }
+                                                };
+                                                b.child(label)
                                             }),
                                         ),
                                     ),
@@ -4570,9 +4756,6 @@ impl AteljeApp {
                             .child(
                                 div()
                                     .flex_1()
-                                    .p(px(14.))
-                                    .rounded(px(20.))
-                                    .bg(t.surface_container())
                                     .flex()
                                     .flex_col()
                                     .gap(px(10.))
@@ -4580,41 +4763,32 @@ impl AteljeApp {
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(9.))
+                                            .gap(px(8.))
+                                            .child(icon(
+                                                "icons/window.svg",
+                                                px(17.),
+                                                t.on_surface_variant(),
+                                            ))
                                             .child(
                                                 div()
-                                                    .w(px(28.))
-                                                    .h(px(28.))
-                                                    .rounded(px(8.))
-                                                    .bg(theme::hex_alpha(0x79B7F2, 0x26))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(icon(
-                                                        "icons/window.svg",
-                                                        px(15.),
-                                                        theme::hex(0x79B7F2),
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(14.))
-                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_size(px(16.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(t.on_surface())
                                                     .child("Window Buttons"),
                                             ),
                                     )
                                     .child(
-                                        div().flex().gap(px(5.)).children(
+                                        div().flex().gap(px(3.)).children(
                                             [
                                                 WindowControlsMode::Auto,
                                                 WindowControlsMode::Show,
                                                 WindowControlsMode::Hide,
                                             ]
                                             .into_iter()
-                                            .map(|wc| {
+                                            .enumerate()
+                                            .map(|(i, wc)| {
                                                 let on = self.config.window_controls == wc;
-                                                div()
+                                                let mut b = div()
                                                     .id(SharedString::from(format!(
                                                         "wc-mode-{wc:?}"
                                                     )))
@@ -4623,49 +4797,48 @@ impl AteljeApp {
                                                     }))
                                                     .cursor_pointer()
                                                     .flex_1()
-                                                    .h(px(42.))
-                                                    .rounded(px(if on { 16. } else { 12. }))
-                                                    .bg(if on {
-                                                        theme::hex_alpha(0x79B7F2, 0x2E)
-                                                    } else {
-                                                        t.surface_high()
-                                                    })
-                                                    .hover(|s| {
-                                                        if on {
-                                                            s
-                                                        } else {
-                                                            s.bg(t.surface_highest())
-                                                        }
-                                                    })
-                                                    .text_color(if on {
-                                                        theme::hex(0xA4D0F8)
-                                                    } else {
-                                                        t.on_surface_variant()
-                                                    })
-                                                    .text_size(px(13.))
-                                                    .font_weight(FontWeight::BOLD)
+                                                    .h(px(44.))
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .child(wc.label())
+                                                    .text_size(px(15.))
+                                                    .font_weight(FontWeight::SEMIBOLD);
+                                                b = if on {
+                                                    b.rounded_full()
+                                                        .bg(t.primary())
+                                                        .text_color(t.on_primary())
+                                                } else {
+                                                    let e = b
+                                                        .bg(t.surface_high())
+                                                        .hover(|s| s.bg(t.surface_highest()))
+                                                        .text_color(t.on_surface_variant());
+                                                    if i == 0 {
+                                                        e.rounded_l(px(22.)).rounded_r(px(8.))
+                                                    } else if i == 2 {
+                                                        e.rounded_l(px(8.)).rounded_r(px(22.))
+                                                    } else {
+                                                        e.rounded(px(8.))
+                                                    }
+                                                };
+                                                b.child(wc.label())
                                             }),
                                         ),
                                     ),
                             ),
                     )
-                    // Footer status
+                    // Footer
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
                             .pt(px(2.))
-                            .text_size(px(13.))
+                            .text_size(px(14.))
                             .text_color(t.on_surface_variant())
                             .child(if self.config.ai.has_flux_erase() {
-                                "Native Vulkan FLUX.1-Fill ready"
+                                "FLUX.1-Fill Vulkan ready"
                             } else {
-                                "Fast local inpaint active (optional FLUX.1-Fill GGUF in ~/.local/share/atelje/models)"
+                                "Local inpaint active"
                             })
                             .child(format!("Atelje {}", env!("CARGO_PKG_VERSION"))),
                     ),

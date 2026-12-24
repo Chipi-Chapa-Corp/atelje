@@ -107,6 +107,19 @@ pub enum MaskBrushMode {
     PaintSubtract,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CropHandle {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+    Left,
+    Right,
+    Top,
+    Bottom,
+    Move,
+}
+
 #[derive(Debug, Clone)]
 pub struct Toast {
     pub message: String,
@@ -254,6 +267,8 @@ pub struct AteljeApp {
     pub darkroom_thumb_fallback: Option<Arc<RenderImage>>,
     pub darkroom_original: Option<Arc<RenderImage>>,
     pub darkroom_edited: Option<Arc<RenderImage>>,
+    pub darkroom_fast_src: Option<Arc<RgbaImage>>,
+    pub darkroom_stage_rect: (f32, f32, f32, f32),
     pub darkroom_hires_loaded: bool,
     pub darkroom_fade_start: Option<Instant>,
     pub darkroom_fade_alpha: f32,
@@ -268,6 +283,9 @@ pub struct AteljeApp {
     pub darkroom_pan: (f32, f32),
     pub dragging_pan: bool,
     pub pan_last_pos: (f32, f32),
+    pub dragging_crop: Option<CropHandle>,
+    pub crop_drag_start: (f32, f32),
+    pub crop_drag_orig: [f32; 4],
     pub erase_menu_open: bool,
     pub erase_busy: bool,
     pub save_menu_open: bool,
@@ -335,14 +353,7 @@ impl AteljeApp {
             StartupAction::OpenGPhotosLargest | StartupAction::OpenGPhotosAlbum(_) => {
                 (None, Some(startup))
             }
-            StartupAction::Default => (
-                config
-                    .last_folder
-                    .clone()
-                    .filter(|p| p.is_dir())
-                    .or_else(default_pictures_dir),
-                None,
-            ),
+            StartupAction::Default => (default_pictures_dir(), None),
         };
 
         let mut app = Self {
@@ -402,6 +413,8 @@ impl AteljeApp {
             darkroom_thumb_fallback: None,
             darkroom_original: None,
             darkroom_edited: None,
+            darkroom_fast_src: None,
+            darkroom_stage_rect: (360.0, 66.0, 900.0, 700.0),
             darkroom_hires_loaded: false,
             darkroom_fade_start: None,
             darkroom_fade_alpha: 1.0,
@@ -416,6 +429,9 @@ impl AteljeApp {
             darkroom_pan: (0.0, 0.0),
             dragging_pan: false,
             pan_last_pos: (0.0, 0.0),
+            dragging_crop: None,
+            crop_drag_start: (0.0, 0.0),
+            crop_drag_orig: [0.0, 0.0, 1.0, 1.0],
             erase_menu_open: false,
             erase_busy: false,
             save_menu_open: false,
@@ -961,8 +977,9 @@ impl AteljeApp {
                         }
                         self.full_cache_order.push_back(photo_idx);
                     }
-                    self.full_cache.insert(photo_idx, rgba);
+                    self.full_cache.insert(photo_idx, rgba.clone());
                     if self.darkroom_photo_idx == Some(photo_idx) {
+                        self.darkroom_fast_src = Some(make_fast_preview_src(&rgba));
                         self.darkroom_original = Some(preview_bgra.clone());
                         if !self.darkroom_hires_loaded {
                             self.darkroom_hires_loaded = true;
@@ -1325,10 +1342,12 @@ impl AteljeApp {
         self.darkroom_fade_alpha = if self.darkroom_hires_loaded { 1.0 } else { 0.0 };
         self.rebuild_mask_silhouette();
         if let Some(cached_rgba) = self.full_cache.get(&photo_idx).cloned() {
+            self.darkroom_fast_src = Some(make_fast_preview_src(&cached_rgba));
             let preview = rgba_image_to_render_image((*cached_rgba).clone());
             self.darkroom_original = Some(preview);
             self.schedule_darkroom_render(cx);
         } else {
+            self.darkroom_fast_src = None;
             self.load_full_photo(photo_idx);
         }
         cx.notify();
@@ -1411,6 +1430,45 @@ impl AteljeApp {
         });
     }
 
+    pub fn set_darkroom_tab(&mut self, tab: DarkroomTab, cx: &mut Context<Self>) {
+        let prev = self.darkroom_tab;
+        self.darkroom_tab = tab;
+        self.color_pick_cursor = None;
+        self.dragging_crop = None;
+        if (prev == DarkroomTab::CropDoc) != (tab == DarkroomTab::CropDoc) {
+            self.schedule_darkroom_render(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn render_darkroom_interactive_now(&mut self, cx: &mut Context<Self>) {
+        let Some(photo_idx) = self.darkroom_photo_idx else {
+            return;
+        };
+        let Some(src) = self
+            .darkroom_fast_src
+            .as_ref()
+            .or_else(|| self.full_cache.get(&photo_idx))
+            .cloned()
+        else {
+            return;
+        };
+        let mut recipe = self.photos[photo_idx].recipe.clone();
+        if self.darkroom_tab == DarkroomTab::CropDoc {
+            recipe.crop_doc.crop_rect = [0.0, 0.0, 1.0, 1.0];
+        }
+        self.darkroom_generation = self.darkroom_generation.wrapping_add(1);
+        let show_tint = if self.show_mask_overlay && recipe.active_mask.is_some() {
+            Some(self.theme.scheme.primary)
+        } else {
+            None
+        };
+        let edited = render_edited(&src, &recipe, None, show_tint);
+        self.darkroom_edited = Some(rgba_image_to_render_image(edited));
+        cx.notify();
+    }
+
     pub fn schedule_darkroom_render(&mut self, cx: &mut Context<Self>) {
         let Some(photo_idx) = self.darkroom_photo_idx else {
             return;
@@ -1418,7 +1476,10 @@ impl AteljeApp {
         let Some(src) = self.full_cache.get(&photo_idx).cloned() else {
             return;
         };
-        let recipe = self.photos[photo_idx].recipe.clone();
+        let mut recipe = self.photos[photo_idx].recipe.clone();
+        if self.darkroom_tab == DarkroomTab::CropDoc {
+            recipe.crop_doc.crop_rect = [0.0, 0.0, 1.0, 1.0];
+        }
         self.darkroom_generation = self.darkroom_generation.wrapping_add(1);
         let generation = self.darkroom_generation;
         let show_tint = if self.show_mask_overlay && recipe.active_mask.is_some() {
@@ -1621,9 +1682,212 @@ impl AteljeApp {
         }
         if kind == FaderKind::ColorRadius {
             cx.notify();
+        } else if self.dragging_fader.is_some() {
+            self.render_darkroom_interactive_now(cx);
         } else {
             self.schedule_darkroom_render(cx);
         }
+    }
+
+    pub fn finish_fader_drag(&mut self, cx: &mut Context<Self>) {
+        if self.dragging_fader.take().is_some() {
+            if let Some(folder) = &self.current_folder {
+                let _ = save_album_state(folder, &self.photos);
+            }
+            self.schedule_darkroom_render(cx);
+        }
+    }
+
+    pub fn begin_crop_drag(&mut self, handle: CropHandle, x: f32, y: f32, cx: &mut Context<Self>) {
+        let Some(idx) = self.darkroom_photo_idx else {
+            return;
+        };
+        self.push_recipe_undo(idx);
+        self.dragging_crop = Some(handle);
+        self.crop_drag_start = (x, y);
+        self.crop_drag_orig = self.photos[idx].recipe.crop_doc.crop_rect;
+        cx.notify();
+    }
+
+    pub fn update_crop_drag(&mut self, x: f32, y: f32, cx: &mut Context<Self>) {
+        let Some(handle) = self.dragging_crop else {
+            return;
+        };
+        let Some(idx) = self.darkroom_photo_idx else {
+            return;
+        };
+        let (_, _, disp_w, disp_h) = self.darkroom_stage_rect;
+        let du = (x - self.crop_drag_start.0) / disp_w.max(1.0);
+        let dv = (y - self.crop_drag_start.1) / disp_h.max(1.0);
+        let [ox0, oy0, ox1, oy1] = self.crop_drag_orig;
+        let min_span = 0.08f32;
+        let next = match handle {
+            CropHandle::TopLeft => [
+                (ox0 + du).clamp(0.0, ox1 - min_span),
+                (oy0 + dv).clamp(0.0, oy1 - min_span),
+                ox1,
+                oy1,
+            ],
+            CropHandle::TopRight => [
+                ox0,
+                (oy0 + dv).clamp(0.0, oy1 - min_span),
+                (ox1 + du).clamp(ox0 + min_span, 1.0),
+                oy1,
+            ],
+            CropHandle::BottomLeft => [
+                (ox0 + du).clamp(0.0, ox1 - min_span),
+                oy0,
+                ox1,
+                (oy1 + dv).clamp(oy0 + min_span, 1.0),
+            ],
+            CropHandle::BottomRight => [
+                ox0,
+                oy0,
+                (ox1 + du).clamp(ox0 + min_span, 1.0),
+                (oy1 + dv).clamp(oy0 + min_span, 1.0),
+            ],
+            CropHandle::Left => [(ox0 + du).clamp(0.0, ox1 - min_span), oy0, ox1, oy1],
+            CropHandle::Right => [ox0, oy0, (ox1 + du).clamp(ox0 + min_span, 1.0), oy1],
+            CropHandle::Top => [ox0, (oy0 + dv).clamp(0.0, oy1 - min_span), ox1, oy1],
+            CropHandle::Bottom => [ox0, oy0, ox1, (oy1 + dv).clamp(oy0 + min_span, 1.0)],
+            CropHandle::Move => {
+                let cw = ox1 - ox0;
+                let ch = oy1 - oy0;
+                let nx0 = (ox0 + du).clamp(0.0, 1.0 - cw);
+                let ny0 = (oy0 + dv).clamp(0.0, 1.0 - ch);
+                [nx0, ny0, nx0 + cw, ny0 + ch]
+            }
+        };
+        self.photos[idx].recipe.crop_doc.crop_rect = next;
+        cx.notify();
+    }
+
+    pub fn set_crop_aspect(&mut self, ratio: Option<f32>, cx: &mut Context<Self>) {
+        let Some(idx) = self.darkroom_photo_idx else {
+            return;
+        };
+        self.push_recipe_undo(idx);
+        let Some(target) = ratio else {
+            self.photos[idx].recipe.crop_doc.crop_rect = [0.0, 0.0, 1.0, 1.0];
+            if let Some(folder) = &self.current_folder {
+                let _ = save_album_state(folder, &self.photos);
+            }
+            cx.notify();
+            return;
+        };
+        let turns = self.photos[idx].recipe.crop_doc.quarter_turns % 4;
+        let photo = &self.photos[idx];
+        let img_aspect = if turns % 2 == 1 {
+            (photo.height.max(1) as f32 / photo.width.max(1) as f32).clamp(0.25, 4.0)
+        } else {
+            (photo.width.max(1) as f32 / photo.height.max(1) as f32).clamp(0.25, 4.0)
+        };
+        let (cw, ch) = if target > img_aspect {
+            (1.0, (img_aspect / target).clamp(0.1, 1.0))
+        } else {
+            ((target / img_aspect).clamp(0.1, 1.0), 1.0)
+        };
+        let x0 = (1.0 - cw) * 0.5;
+        let y0 = (1.0 - ch) * 0.5;
+        self.photos[idx].recipe.crop_doc.crop_rect = [x0, y0, x0 + cw, y0 + ch];
+        if let Some(folder) = &self.current_folder {
+            let _ = save_album_state(folder, &self.photos);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_doc_scan(&mut self, mode: DocScanMode, cx: &mut Context<Self>) {
+        let Some(idx) = self.darkroom_photo_idx else {
+            return;
+        };
+        self.push_recipe_undo(idx);
+        let cur = self.photos[idx].recipe.crop_doc.doc_scan;
+        self.photos[idx].recipe.crop_doc.doc_scan = if cur == mode { DocScanMode::Off } else { mode };
+        if let Some(folder) = &self.current_folder {
+            let _ = save_album_state(folder, &self.photos);
+        }
+        self.schedule_darkroom_render(cx);
+    }
+
+    pub fn is_auto_fix_active(&self, photo_idx: usize) -> bool {
+        let Some(p) = self.photos.get(photo_idx) else {
+            return false;
+        };
+        let t = &p.recipe.tone;
+        t.shadows > 8.0 || t.highlights < -8.0 || t.dehaze > 8.0
+    }
+
+    pub fn toggle_auto_fix(&mut self, cx: &mut Context<Self>) {
+        let Some(idx) = self.darkroom_photo_idx else {
+            return;
+        };
+        let active = self.is_auto_fix_active(idx);
+        self.push_recipe_undo(idx);
+        if active {
+            let t = &mut self.photos[idx].recipe.tone;
+            t.shadows = 0.0;
+            t.highlights = 0.0;
+            t.dehaze = 0.0;
+            t.vibrance = 0.0;
+        } else {
+            // Apply detected tone fixes, or balanced subtle studio lift
+            let issues = self.photos[idx].issues.clone();
+            let t = &mut self.photos[idx].recipe.tone;
+            let mut applied_any = false;
+            for iss in issues {
+                match iss.kind {
+                    IssueKind::LiftShadows { strength } => {
+                        t.shadows = strength;
+                        applied_any = true;
+                    }
+                    IssueKind::RecoverHighlights { strength } => {
+                        t.highlights = -strength;
+                        applied_any = true;
+                    }
+                    IssueKind::Dehaze { strength } => {
+                        t.dehaze = strength;
+                        applied_any = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !applied_any {
+                t.shadows = 22.0;
+                t.highlights = -18.0;
+                t.dehaze = 14.0;
+                t.vibrance = 10.0;
+            }
+        }
+        if let Some(folder) = &self.current_folder {
+            let _ = save_album_state(folder, &self.photos);
+        }
+        self.schedule_darkroom_render(cx);
+    }
+
+    pub fn toggle_ai_denoise(&mut self, cx: &mut Context<Self>) {
+        let Some(idx) = self.darkroom_photo_idx else {
+            return;
+        };
+        self.push_recipe_undo(idx);
+        let cur = self.photos[idx].recipe.tone.denoise;
+        self.photos[idx].recipe.tone.denoise = if cur > 5.0 { 0.0 } else { 52.0 };
+        if let Some(folder) = &self.current_folder {
+            let _ = save_album_state(folder, &self.photos);
+        }
+        self.schedule_darkroom_render(cx);
+    }
+
+    pub fn toggle_ai_unblur(&mut self, cx: &mut Context<Self>) {
+        let Some(idx) = self.darkroom_photo_idx else {
+            return;
+        };
+        self.push_recipe_undo(idx);
+        let cur = self.photos[idx].recipe.tone.detail;
+        self.photos[idx].recipe.tone.detail = if cur > 5.0 { 0.0 } else { 48.0 };
+        if let Some(folder) = &self.current_folder {
+            let _ = save_album_state(folder, &self.photos);
+        }
+        self.schedule_darkroom_render(cx);
     }
 
     pub fn reset_fader(&mut self, kind: FaderKind, cx: &mut Context<Self>) {
@@ -2198,11 +2462,33 @@ impl AteljeApp {
     }
 }
 
+fn make_fast_preview_src(rgba: &RgbaImage) -> Arc<RgbaImage> {
+    let max_dim = 640u32;
+    if rgba.width() <= max_dim && rgba.height() <= max_dim {
+        return Arc::new(rgba.clone());
+    }
+    let scale = max_dim as f32 / rgba.width().max(rgba.height()) as f32;
+    let nw = (rgba.width() as f32 * scale).round().max(1.0) as u32;
+    let nh = (rgba.height() as f32 * scale).round().max(1.0) as u32;
+    Arc::new(image::imageops::resize(
+        rgba,
+        nw,
+        nh,
+        image::imageops::FilterType::Nearest,
+    ))
+}
+
 fn default_pictures_dir() -> Option<PathBuf> {
     if let Some(p) = dirs::picture_dir()
         && p.is_dir()
     {
         return Some(p);
+    }
+    if let Some(h) = dirs::home_dir() {
+        let pic = h.join("Pictures");
+        if pic.is_dir() {
+            return Some(pic);
+        }
     }
     None
 }

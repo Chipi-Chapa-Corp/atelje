@@ -150,12 +150,36 @@ impl Default for DoubleExposureParams {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+fn default_crop_rect() -> [f32; 4] {
+    [0.0, 0.0, 1.0, 1.0]
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CropDocParams {
     #[serde(default)]
     pub quarter_turns: u8,
     pub rotation_deg: f32,
+    #[serde(default = "default_crop_rect")]
+    pub crop_rect: [f32; 4],
     pub doc_scan: DocScanMode,
+}
+
+impl Default for CropDocParams {
+    fn default() -> Self {
+        Self {
+            quarter_turns: 0,
+            rotation_deg: 0.0,
+            crop_rect: default_crop_rect(),
+            doc_scan: DocScanMode::Off,
+        }
+    }
+}
+
+impl CropDocParams {
+    pub fn has_crop(&self) -> bool {
+        let [x0, y0, x1, y1] = self.crop_rect;
+        x0 > 0.002 || y0 > 0.002 || x1 < 0.998 || y1 < 0.998
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -272,6 +296,7 @@ impl EditRecipe {
             && self.double_exp.overlay_path.is_none()
             && self.crop_doc.quarter_turns.is_multiple_of(4)
             && self.crop_doc.rotation_deg.abs() < 0.05
+            && !self.crop_doc.has_crop()
             && self.crop_doc.doc_scan == DocScanMode::Off
             && self.erased_override.is_none()
     }
@@ -504,6 +529,18 @@ pub fn render_edited(
     };
     if recipe.crop_doc.rotation_deg.abs() >= 0.05 {
         img = rotate_auto_crop(&img, recipe.crop_doc.rotation_deg);
+    }
+    if recipe.crop_doc.has_crop() {
+        let [rx0, ry0, rx1, ry1] = recipe.crop_doc.crop_rect;
+        let iw = img.width().max(1);
+        let ih = img.height().max(1);
+        let x0 = ((rx0.clamp(0.0, 0.95) * iw as f32).round() as u32).min(iw - 1);
+        let y0 = ((ry0.clamp(0.0, 0.95) * ih as f32).round() as u32).min(ih - 1);
+        let x1 = ((rx1.clamp(0.05, 1.0) * iw as f32).round() as u32).clamp(x0 + 1, iw);
+        let y1 = ((ry1.clamp(0.05, 1.0) * ih as f32).round() as u32).clamp(y0 + 1, ih);
+        let cw = (x1 - x0).max(1);
+        let ch = (y1 - y0).max(1);
+        img = image::imageops::crop_imm(&img, x0, y0, cw, ch).to_image();
     }
 
     let w = img.width() as usize;
@@ -1242,5 +1279,15 @@ mod tests {
         recipe.crop_doc.quarter_turns = 1;
         let out = render_edited(&img, &recipe, None, None);
         assert_eq!((out.width(), out.height()), (12, 30));
+    }
+
+    #[test]
+    fn crop_rect_extracts_exact_subregion() {
+        let img = RgbaImage::new(100, 80);
+        let mut recipe = EditRecipe::default();
+        recipe.crop_doc.crop_rect = [0.25, 0.25, 0.75, 0.75];
+        assert!(!recipe.is_identity());
+        let out = render_edited(&img, &recipe, None, None);
+        assert_eq!((out.width(), out.height()), (50, 40));
     }
 }

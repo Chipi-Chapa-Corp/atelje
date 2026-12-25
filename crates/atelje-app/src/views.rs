@@ -844,6 +844,9 @@ impl AteljeApp {
         div()
             .id("back-nav-pill")
             .on_click(cx.listener(move |this, _, _, cx| {
+                if this.ai_busy.is_some() || this.erase_busy {
+                    this.cancel_active_ai(cx);
+                }
                 this.view = target;
                 this.split_compare = false;
                 this.save_menu_open = false;
@@ -2462,8 +2465,89 @@ impl AteljeApp {
                                 })
                             }),
                     )
+                    // Live AI Progress & Cancel floating pill on stage (visible even when Side Sheet is hidden!)
+                    .when_some(self.ai_progress.clone(), |el, prog| {
+                        let pct = (prog.fraction.clamp(0.0, 1.0) * 100.0).round() as u32;
+                        let title = if self.ai_active_label.is_empty() {
+                            prog.stage.clone()
+                        } else {
+                            format!("{}: {}", self.ai_active_label, prog.stage)
+                        };
+                        el.child(
+                            div()
+                                .occlude()
+                                .absolute()
+                                .top(px(14.))
+                                .right(px(14.))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .min_w(px(240.))
+                                .max_w(px(340.))
+                                .px(px(14.))
+                                .py(px(10.))
+                                .rounded(px(18.))
+                                .bg(t.surface_high())
+                                .shadow(theme::floating_shadow())
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(10.))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.on_surface())
+                                                .child(title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(t.on_surface_variant())
+                                                .child(format!("{pct}%")),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("stage-ai-cancel")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cancel_active_ai(cx);
+                                                }))
+                                                .cursor_pointer()
+                                                .w(px(26.))
+                                                .h(px(26.))
+                                                .rounded_full()
+                                                .hover(|s| s.bg(t.surface_highest()))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(icon("icons/x.svg", px(14.), t.on_surface())),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(4.))
+                                        .rounded_full()
+                                        .bg(t.surface_highest())
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(relative(prog.fraction.clamp(0.03, 1.0)))
+                                                .rounded_full()
+                                                .bg(t.primary()),
+                                        ),
+                                ),
+                        )
+                    })
                     // Subtle loading badge while full-res decodes/downloads
-                    .when(!hires_loaded, |el| {
+                    .when(!hires_loaded && self.ai_progress.is_none(), |el| {
                         el.child(
                             div()
                                 .absolute()
@@ -2805,6 +2889,52 @@ impl AteljeApp {
                                 )
                                 .child(
                                     div()
+                                        .id("ctx-refine-opt")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.run_ai_edit(AiEditKind::AiRefine, None, cx);
+                                        }))
+                                        .cursor_pointer()
+                                        .h(px(40.))
+                                        .px(px(14.))
+                                        .rounded_full()
+                                        .hover(|s| s.bg(t.surface_highest()))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(icon("icons/detail.svg", px(16.), t.on_surface()))
+                                        .child(
+                                            div()
+                                                .text_size(px(14.))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(t.on_surface())
+                                                .child("Refine in mask"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("ctx-aidenoise-opt")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.run_ai_edit(AiEditKind::AiDenoise, None, cx);
+                                        }))
+                                        .cursor_pointer()
+                                        .h(px(40.))
+                                        .px(px(14.))
+                                        .rounded_full()
+                                        .hover(|s| s.bg(t.surface_highest()))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(icon("icons/denoise.svg", px(16.), t.on_surface()))
+                                        .child(
+                                            div()
+                                                .text_size(px(14.))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(t.on_surface())
+                                                .child("AI Denoise in mask"),
+                                        ),
+                                )
+                                .child(
+                                    div()
                                         .id("ctx-unblur-opt")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.run_local_unblur(cx);
@@ -3011,8 +3141,12 @@ impl AteljeApp {
         let ailight_on = ai_edit
             .as_ref()
             .is_some_and(|a| a.kind == AiEditKind::AiLight && a.strength > 0.005);
-        let unblur_on = tone.detail > 5.0;
-        let denoise_on = tone.denoise > 5.0;
+        let airefine_on = ai_edit
+            .as_ref()
+            .is_some_and(|a| a.kind == AiEditKind::AiRefine && a.strength > 0.005);
+        let aidenoise_on = ai_edit
+            .as_ref()
+            .is_some_and(|a| a.kind == AiEditKind::AiDenoise && a.strength > 0.005);
         let doc_mode = photo.recipe.crop_doc.doc_scan;
         let has_doc_issue = photo
             .issues
@@ -3055,7 +3189,7 @@ impl AteljeApp {
                                 "ai-deglare".into(),
                                 "icons/glare.svg",
                                 if self.ai_busy == Some(AiEditKind::DeGlare) {
-                                    "Working…".into()
+                                    "Cancel".into()
                                 } else {
                                     "De-glare".into()
                                 },
@@ -3070,7 +3204,7 @@ impl AteljeApp {
                                 "ai-deshadow".into(),
                                 "icons/deshadow.svg",
                                 if self.ai_busy == Some(AiEditKind::DeShadow) {
-                                    "Working…".into()
+                                    "Cancel".into()
                                 } else {
                                     "De-shadow".into()
                                 },
@@ -3090,7 +3224,7 @@ impl AteljeApp {
                                 "ai-light".into(),
                                 "icons/sparkles.svg",
                                 if self.ai_busy == Some(AiEditKind::AiLight) {
-                                    "Working…".into()
+                                    "Cancel".into()
                                 } else {
                                     "AI Light".into()
                                 },
@@ -3127,20 +3261,32 @@ impl AteljeApp {
                             .gap(px(8.))
                             .child(self.m3e_toggle_btn(
                                 t,
-                                "ai-unblur".into(),
+                                "ai-refine".into(),
                                 "icons/detail.svg",
-                                "Unblur".into(),
-                                unblur_on,
-                                |this, _, _, cx| this.toggle_ai_unblur(cx),
+                                if self.ai_busy == Some(AiEditKind::AiRefine) {
+                                    "Cancel".into()
+                                } else {
+                                    "Refine".into()
+                                },
+                                airefine_on,
+                                |this, _, _, cx| {
+                                    this.toggle_ai_studio_tool(AiEditKind::AiRefine, cx);
+                                },
                                 cx,
                             ))
                             .child(self.m3e_toggle_btn(
                                 t,
                                 "ai-denoise".into(),
                                 "icons/denoise.svg",
-                                "Denoise".into(),
-                                denoise_on,
-                                |this, _, _, cx| this.toggle_ai_denoise(cx),
+                                if self.ai_busy == Some(AiEditKind::AiDenoise) {
+                                    "Cancel".into()
+                                } else {
+                                    "Denoise".into()
+                                },
+                                aidenoise_on,
+                                |this, _, _, cx| {
+                                    this.toggle_ai_studio_tool(AiEditKind::AiDenoise, cx);
+                                },
                                 cx,
                             )),
                     )
@@ -3232,7 +3378,72 @@ impl AteljeApp {
                                         },
                                     )),
                             ),
-                    ),
+                    )
+                    .when_some(self.ai_progress.clone(), |col, prog| {
+                        let pct = (prog.fraction.clamp(0.0, 1.0) * 100.0).round() as u32;
+                        col.child(
+                            div()
+                                .w_full()
+                                .pt(px(2.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.on_surface_variant())
+                                                .child(prog.stage),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(t.on_surface())
+                                                .child(format!("{pct}%")),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("panel-ai-cancel")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cancel_active_ai(cx);
+                                                }))
+                                                .cursor_pointer()
+                                                .w(px(26.))
+                                                .h(px(26.))
+                                                .rounded_full()
+                                                .hover(|s| s.bg(t.surface_high()))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(icon("icons/x.svg", px(14.), t.on_surface())),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .h(px(4.))
+                                        .rounded_full()
+                                        .bg(t.surface_highest())
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(relative(prog.fraction.clamp(0.03, 1.0)))
+                                                .rounded_full()
+                                                .bg(t.primary()),
+                                        ),
+                                ),
+                        )
+                    }),
             )
             .when_some(ai_edit, |col, layer| {
                 col.child(self.render_fader(

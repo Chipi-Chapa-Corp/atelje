@@ -5,14 +5,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use atelje_core::{
-    AdbDevice, AiEditKind, AiEditLayer, AiEditRequest, AlbumDiskCache, CachedPhotoMeta, Config,
-    DESCRIPTOR_DIM, DocScanMode, EditRecipe, GPhotosAlbum, GPhotosClient, GpuInfo, HotkeyMap,
-    HotkeyPreset, IssueKind, M3Scheme, MaskData, PhotoDecision, PhotoItem, PhotoStack, SourceKind,
-    SubfolderEntry, ThemeMode, VramProfile, WindowControlsMode, analyze_thumbnail,
-    apply_cull_to_trash, build_stacks, detect_adb_devices, erase_masked_object, extract_seed_rgb,
-    inspect_thumbnail, load_album_cache, render_edited, rgba_to_bgra, run_flux2_ai_edit,
-    sample_average_color, save_album_cache, save_album_state, save_jpeg_preserving_metadata,
-    scan_folder, scan_subfolders, segment_at_point, sync_adb_album,
+    AdbDevice, AiCancelToken, AiEditKind, AiEditLayer, AiEditRequest, AiProgress, AiRunOutcome,
+    AlbumDiskCache, CachedPhotoMeta, Config, DESCRIPTOR_DIM, DocScanMode, EditRecipe, GPhotosAlbum,
+    GPhotosClient, GpuInfo, HotkeyMap, HotkeyPreset, IssueKind, M3Scheme, MaskData, PhotoDecision,
+    PhotoItem, PhotoStack, SourceKind, SubfolderEntry, ThemeMode, VramProfile, WindowControlsMode,
+    ai_cache_path, analyze_thumbnail, apply_cull_to_trash, build_stacks, detect_adb_devices,
+    erase_masked_object, extract_seed_rgb, inspect_thumbnail, load_album_cache, render_edited,
+    rgba_to_bgra, run_flux2_ai_edit, sample_average_color, save_album_cache, save_album_state,
+    save_jpeg_preserving_metadata, scan_folder, scan_subfolders, segment_at_point, sync_adb_album,
 };
 use gpui::{
     Context, FocusHandle, Focusable, KeyDownEvent, KeyUpEvent, RenderImage, ScrollDelta,
@@ -189,16 +189,22 @@ pub enum BgEvent {
         img: Arc<RenderImage>,
         elapsed_ms: u128,
     },
+    AiProgress {
+        job_id: u64,
+        progress: AiProgress,
+    },
     EraseFinished {
+        job_id: u64,
         photo_idx: usize,
-        result: Result<PathBuf, String>,
+        result: Result<AiRunOutcome, String>,
     },
     AiEditFinished {
+        job_id: u64,
         photo_idx: usize,
         kind: AiEditKind,
         label: String,
         strength: f32,
-        result: Result<(PathBuf, Arc<RgbaImage>), String>,
+        result: Result<(AiRunOutcome, Option<Arc<RgbaImage>>), String>,
     },
     SaveFinished {
         photo_idx: usize,
@@ -298,6 +304,10 @@ pub struct AteljeApp {
     pub erase_menu_open: bool,
     pub erase_busy: bool,
     pub ai_busy: Option<AiEditKind>,
+    pub ai_job_id: u64,
+    pub ai_cancel: Option<AiCancelToken>,
+    pub ai_progress: Option<AiProgress>,
+    pub ai_active_label: String,
     pub ai_prompt_text: String,
     pub ai_prompt_focused: bool,
     pub ai_layer_cache: HashMap<PathBuf, Arc<RgbaImage>>,
@@ -449,6 +459,10 @@ impl AteljeApp {
             erase_menu_open: false,
             erase_busy: false,
             ai_busy: None,
+            ai_job_id: 0,
+            ai_cancel: None,
+            ai_progress: None,
+            ai_active_label: String::new(),
             ai_prompt_text: String::new(),
             ai_prompt_focused: false,
             ai_layer_cache: HashMap::new(),
@@ -1039,18 +1053,48 @@ impl AteljeApp {
                         self.cull_full_imgs.insert(photo_idx, img);
                     }
                 }
-                BgEvent::EraseFinished { photo_idx, result } => {
+                BgEvent::AiProgress { job_id, progress } => {
+                    if job_id == self.ai_job_id {
+                        self.ai_progress = Some(progress);
+                    }
+                }
+                BgEvent::EraseFinished {
+                    job_id,
+                    photo_idx,
+                    result,
+                } => {
+                    if job_id != self.ai_job_id {
+                        continue;
+                    }
                     self.erase_busy = false;
+                    self.ai_cancel = None;
+                    self.ai_progress = None;
                     match result {
-                        Ok(erased_path) => {
+                        Ok(AiRunOutcome::Cancelled) => {
+                            self.set_toast("Erase cancelled", cx);
+                        }
+                        Ok(AiRunOutcome::Completed {
+                            path: erased_path,
+                            from_cache,
+                        }) => {
                             if let Some(photo) = self.photos.get_mut(photo_idx) {
                                 photo.recipe.erased_override = Some(erased_path.clone());
                                 photo.recipe.active_mask = None;
                             }
+                            if let Some(folder) = &self.current_folder {
+                                let _ = save_album_state(folder, &self.photos);
+                            }
                             self.mask_silhouette = None;
                             self.full_cache.remove(&photo_idx);
                             self.load_full_photo(photo_idx);
-                            self.set_toast("Object erased", cx);
+                            self.set_toast(
+                                if from_cache {
+                                    "Object erased (cached)"
+                                } else {
+                                    "Object erased"
+                                },
+                                cx,
+                            );
                         }
                         Err(e) => {
                             self.set_toast(format!("Erase failed: {e}"), cx);
@@ -1058,15 +1102,30 @@ impl AteljeApp {
                     }
                 }
                 BgEvent::AiEditFinished {
+                    job_id,
                     photo_idx,
                     kind,
                     label,
                     strength,
                     result,
                 } => {
+                    if job_id != self.ai_job_id {
+                        continue;
+                    }
                     self.ai_busy = None;
+                    self.ai_cancel = None;
+                    self.ai_progress = None;
                     match result {
-                        Ok((result_path, rgba)) => {
+                        Ok((AiRunOutcome::Cancelled, _)) => {
+                            self.set_toast(format!("{label} cancelled"), cx);
+                        }
+                        Ok((
+                            AiRunOutcome::Completed {
+                                path: result_path,
+                                from_cache,
+                            },
+                            Some(rgba),
+                        )) => {
                             self.ai_layer_fast =
                                 Some((result_path.clone(), make_fast_preview_src(&rgba)));
                             self.ai_layer_cache.insert(result_path.clone(), rgba);
@@ -1078,12 +1137,25 @@ impl AteljeApp {
                                     result_path,
                                     strength,
                                 });
+                                if let Some(folder) = &self.current_folder {
+                                    let _ = save_album_state(folder, &self.photos);
+                                }
                             }
                             self.show_mask_overlay = false;
                             if self.darkroom_photo_idx == Some(photo_idx) {
                                 self.schedule_darkroom_render(cx);
                             }
-                            self.set_toast(format!("{label} applied"), cx);
+                            self.set_toast(
+                                if from_cache {
+                                    format!("{label} (cached)")
+                                } else {
+                                    format!("{label} applied")
+                                },
+                                cx,
+                            );
+                        }
+                        Ok((AiRunOutcome::Completed { .. }, None)) => {
+                            self.set_toast(format!("{label} failed to decode result"), cx);
                         }
                         Err(e) => {
                             self.set_toast(format!("AI edit failed: {e}"), cx);
@@ -1374,6 +1446,27 @@ impl AteljeApp {
     pub fn open_darkroom(&mut self, photo_idx: usize, cx: &mut Context<Self>) {
         if photo_idx >= self.photos.len() {
             return;
+        }
+        if self.ai_busy.is_some() || self.erase_busy {
+            self.cancel_active_ai(cx);
+        }
+        // Validate any persisted cached AI layer on disk so missing cache files never break rendering
+        if let Some(layer) = self.photos[photo_idx].recipe.ai_edit.clone() {
+            if layer.result_path.is_file() {
+                if !self.ai_layer_cache.contains_key(&layer.result_path)
+                    && let Ok(img) = image::open(&layer.result_path)
+                {
+                    let rgba = Arc::new(img.to_rgba8());
+                    self.ai_layer_fast =
+                        Some((layer.result_path.clone(), make_fast_preview_src(&rgba)));
+                    self.ai_layer_cache.insert(layer.result_path, rgba);
+                } else if let Some(cached) = self.ai_layer_cache.get(&layer.result_path) {
+                    self.ai_layer_fast =
+                        Some((layer.result_path.clone(), make_fast_preview_src(cached)));
+                }
+            } else {
+                self.photos[photo_idx].recipe.ai_edit = None;
+            }
         }
         self.darkroom_photo_idx = Some(photo_idx);
         self.view = ViewMode::Darkroom;
@@ -1884,32 +1977,6 @@ impl AteljeApp {
         self.schedule_darkroom_render(cx);
     }
 
-    pub fn toggle_ai_denoise(&mut self, cx: &mut Context<Self>) {
-        let Some(idx) = self.darkroom_photo_idx else {
-            return;
-        };
-        self.push_recipe_undo(idx);
-        let cur = self.photos[idx].recipe.tone.denoise;
-        self.photos[idx].recipe.tone.denoise = if cur > 5.0 { 0.0 } else { 52.0 };
-        if let Some(folder) = &self.current_folder {
-            let _ = save_album_state(folder, &self.photos);
-        }
-        self.schedule_darkroom_render(cx);
-    }
-
-    pub fn toggle_ai_unblur(&mut self, cx: &mut Context<Self>) {
-        let Some(idx) = self.darkroom_photo_idx else {
-            return;
-        };
-        self.push_recipe_undo(idx);
-        let cur = self.photos[idx].recipe.tone.detail;
-        self.photos[idx].recipe.tone.detail = if cur > 5.0 { 0.0 } else { 48.0 };
-        if let Some(folder) = &self.current_folder {
-            let _ = save_album_state(folder, &self.photos);
-        }
-        self.schedule_darkroom_render(cx);
-    }
-
     pub fn reset_fader(&mut self, kind: FaderKind, cx: &mut Context<Self>) {
         let Some(idx) = self.darkroom_photo_idx else {
             return;
@@ -2148,11 +2215,31 @@ impl AteljeApp {
         self.mask_silhouette = Some(bgra_image_to_render_image(bgra));
     }
 
+    pub fn cancel_active_ai(&mut self, cx: &mut Context<Self>) {
+        let was_busy = self.ai_busy.is_some() || self.erase_busy;
+        if let Some(token) = self.ai_cancel.take() {
+            token.cancel();
+        }
+        self.ai_job_id = self.ai_job_id.wrapping_add(1);
+        self.ai_busy = None;
+        self.erase_busy = false;
+        self.ai_progress = None;
+        if was_busy {
+            self.set_toast("AI operation cancelled", cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     pub fn toggle_ai_studio_tool(&mut self, kind: AiEditKind, cx: &mut Context<Self>) {
         let Some(photo_idx) = self.darkroom_photo_idx else {
             return;
         };
-        if self.ai_busy.is_some() {
+        if self.ai_busy == Some(kind) {
+            self.cancel_active_ai(cx);
+            return;
+        }
+        if self.ai_busy.is_some() || self.erase_busy {
             return;
         }
         if self.photos[photo_idx]
@@ -2176,12 +2263,15 @@ impl AteljeApp {
         }
         self.push_recipe_undo(photo_idx);
         self.photos[photo_idx].recipe.ai_edit = None;
+        if let Some(folder) = &self.current_folder {
+            let _ = save_album_state(folder, &self.photos);
+        }
         self.schedule_darkroom_render(cx);
     }
 
     pub fn submit_ai_prompt(&mut self, cx: &mut Context<Self>) {
         let prompt = self.ai_prompt_text.trim().to_string();
-        if prompt.is_empty() || self.ai_busy.is_some() {
+        if prompt.is_empty() || self.ai_busy.is_some() || self.erase_busy {
             return;
         }
         self.ai_prompt_focused = false;
@@ -2197,11 +2287,7 @@ impl AteljeApp {
         let Some(photo_idx) = self.darkroom_photo_idx else {
             return;
         };
-        if self.ai_busy.is_some() {
-            return;
-        }
-        if !self.config.ai.has_flux2_edit() {
-            self.set_toast("FLUX.2-klein-4B GGUF or sd-cli not found", cx);
+        if self.ai_busy.is_some() || self.erase_busy {
             return;
         }
         let Some(base_src) = self.full_cache.get(&photo_idx).cloned() else {
@@ -2226,11 +2312,19 @@ impl AteljeApp {
 
         let mask = self.photos[photo_idx].recipe.active_mask.clone();
         let path = self.photos[photo_idx].path.clone();
-        let toolchain = self.config.ai.clone();
-        let vram_profile = self.config.vram_profile;
         let out_dir = Config::data_dir().join("edits");
-        let tx = self.tx.clone();
-
+        let tag = match kind {
+            AiEditKind::DeGlare => "deglare",
+            AiEditKind::DeShadow => "deshadow",
+            AiEditKind::AiLight => "ailight",
+            AiEditKind::AiRefine => "refine",
+            AiEditKind::AiDenoise => "aidenoise",
+            AiEditKind::CustomPrompt => "prompt",
+        };
+        let resolved_prompt = match custom_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => p,
+            None => kind.default_prompt(),
+        };
         let label = match (&kind, &custom_prompt) {
             (AiEditKind::CustomPrompt, Some(p)) => {
                 let trimmed = p.trim();
@@ -2244,13 +2338,75 @@ impl AteljeApp {
             _ => kind.default_label().to_string(),
         };
         let strength = kind.default_strength();
-        self.ai_busy = Some(kind);
         self.erase_menu_open = false;
 
-        let scope = if mask.is_some() { " (masked)" } else { "" };
-        self.set_toast(format!("Running {label}{scope} via FLUX.2 Vulkan…"), cx);
+        // Fast-path RAM cache hit -> 0 ms instant apply!
+        let expected_cache = ai_cache_path(&out_dir, &path, &input_img, tag, resolved_prompt, mask.as_ref());
+        if let Some(rgba) = self.ai_layer_cache.get(&expected_cache).cloned() {
+            self.ai_layer_fast = Some((expected_cache.clone(), make_fast_preview_src(&rgba)));
+            self.push_recipe_undo(photo_idx);
+            self.photos[photo_idx].recipe.ai_edit = Some(AiEditLayer {
+                kind,
+                label: label.clone(),
+                result_path: expected_cache,
+                strength,
+            });
+            if let Some(folder) = &self.current_folder {
+                let _ = save_album_state(folder, &self.photos);
+            }
+            self.show_mask_overlay = false;
+            self.schedule_darkroom_render(cx);
+            self.set_toast(format!("{label} (cached)"), cx);
+            return;
+        }
+
+        // Fast-path disk cache hit (works even without touching GPU!)
+        if expected_cache.is_file()
+            && let Ok(img) = image::open(&expected_cache)
+        {
+            let rgba = Arc::new(img.to_rgba8());
+            self.ai_layer_fast = Some((expected_cache.clone(), make_fast_preview_src(&rgba)));
+            self.ai_layer_cache.insert(expected_cache.clone(), rgba);
+            self.push_recipe_undo(photo_idx);
+            self.photos[photo_idx].recipe.ai_edit = Some(AiEditLayer {
+                kind,
+                label: label.clone(),
+                result_path: expected_cache,
+                strength,
+            });
+            if let Some(folder) = &self.current_folder {
+                let _ = save_album_state(folder, &self.photos);
+            }
+            self.show_mask_overlay = false;
+            self.schedule_darkroom_render(cx);
+            self.set_toast(format!("{label} (cached)"), cx);
+            return;
+        }
+
+        if !self.config.ai.has_flux2_edit() {
+            self.set_toast("FLUX.2-klein-4B GGUF or sd-cli not found", cx);
+            return;
+        }
+
+        let toolchain = self.config.ai.clone();
+        let vram_profile = self.config.vram_profile;
+        let tx = self.tx.clone();
+        self.ai_job_id = self.ai_job_id.wrapping_add(1);
+        let job_id = self.ai_job_id;
+        let cancel = AiCancelToken::new();
+        self.ai_cancel = Some(cancel.clone());
+        self.ai_busy = Some(kind);
+        self.ai_active_label = label.clone();
+        self.ai_progress = Some(AiProgress {
+            stage: "Starting FLUX.2…".into(),
+            fraction: 0.02,
+        });
 
         std::thread::spawn(move || {
+            let tx_prog = tx.clone();
+            let on_progress = move |progress: AiProgress| {
+                let _ = tx_prog.send(BgEvent::AiProgress { job_id, progress });
+            };
             let res = run_flux2_ai_edit(AiEditRequest {
                 src_path: &path,
                 src_img: &input_img,
@@ -2260,14 +2416,26 @@ impl AteljeApp {
                 toolchain: &toolchain,
                 vram_profile,
                 out_dir: &out_dir,
+                cancel: &cancel,
+                on_progress: &on_progress,
             })
-            .and_then(|out_path| {
-                let loaded = image::open(&out_path)?.to_rgba8();
-                Ok((out_path, Arc::new(loaded)))
+            .and_then(|outcome| match outcome {
+                AiRunOutcome::Cancelled => Ok((AiRunOutcome::Cancelled, None)),
+                AiRunOutcome::Completed { path: out_path, from_cache } => {
+                    let loaded = image::open(&out_path)?.to_rgba8();
+                    Ok((
+                        AiRunOutcome::Completed {
+                            path: out_path,
+                            from_cache,
+                        },
+                        Some(Arc::new(loaded)),
+                    ))
+                }
             })
             .map_err(|e| e.to_string());
 
             let _ = tx.send(BgEvent::AiEditFinished {
+                job_id,
                 photo_idx,
                 kind,
                 label,
@@ -2282,29 +2450,52 @@ impl AteljeApp {
         let Some(photo_idx) = self.darkroom_photo_idx else {
             return;
         };
+        if self.erase_busy {
+            self.cancel_active_ai(cx);
+            return;
+        }
+        if self.ai_busy.is_some() {
+            return;
+        }
         let Some(mask) = self.photos[photo_idx].recipe.active_mask.clone() else {
             return;
         };
         let Some(src) = self.full_cache.get(&photo_idx).cloned() else {
             return;
         };
+        self.ai_job_id = self.ai_job_id.wrapping_add(1);
+        let job_id = self.ai_job_id;
+        let cancel = AiCancelToken::new();
+        self.ai_cancel = Some(cancel.clone());
         self.erase_busy = true;
         self.erase_menu_open = false;
+        self.ai_active_label = "Erase".into();
+        self.ai_progress = Some(AiProgress {
+            stage: "Starting FLUX.1-Fill…".into(),
+            fraction: 0.02,
+        });
         let path = self.photos[photo_idx].path.clone();
         let toolchain = self.config.ai.clone();
         let out_dir = Config::data_dir().join("edits");
         let tx = self.tx.clone();
 
-        if toolchain.has_flux_erase() {
-            self.set_toast("Erasing with FLUX.1-Fill Vulkan…", cx);
-        } else {
-            self.set_toast("Erasing selected region…", cx);
-        }
-
         std::thread::spawn(move || {
-            let res = erase_masked_object(&path, &src, &mask, &toolchain, &out_dir)
-                .map_err(|e| e.to_string());
+            let tx_prog = tx.clone();
+            let on_progress = move |progress: AiProgress| {
+                let _ = tx_prog.send(BgEvent::AiProgress { job_id, progress });
+            };
+            let res = erase_masked_object(
+                &path,
+                &src,
+                &mask,
+                &toolchain,
+                &out_dir,
+                &cancel,
+                &on_progress,
+            )
+            .map_err(|e| e.to_string());
             let _ = tx.send(BgEvent::EraseFinished {
+                job_id,
                 photo_idx,
                 result: res,
             });
@@ -2498,6 +2689,9 @@ impl AteljeApp {
         if key == "escape" {
             if self.ai_prompt_focused {
                 self.ai_prompt_focused = false;
+            } else if self.ai_busy.is_some() || self.erase_busy {
+                self.cancel_active_ai(cx);
+                return;
             } else if self.settings_open {
                 self.settings_open = false;
             } else if self.source_menu_open {

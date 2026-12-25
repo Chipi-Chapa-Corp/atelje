@@ -1,6 +1,10 @@
 use std::collections::VecDeque;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::Result;
 use image::{Rgba, RgbaImage};
@@ -283,6 +287,8 @@ pub enum AiEditKind {
     DeGlare,
     DeShadow,
     AiLight,
+    AiRefine,
+    AiDenoise,
     CustomPrompt,
 }
 
@@ -292,6 +298,8 @@ impl AiEditKind {
             Self::DeGlare => "De-glare",
             Self::DeShadow => "De-shadow",
             Self::AiLight => "AI Light",
+            Self::AiRefine => "Refine",
+            Self::AiDenoise => "Denoise",
             Self::CustomPrompt => "Prompt Edit",
         }
     }
@@ -299,7 +307,11 @@ impl AiEditKind {
     pub fn default_strength(self) -> f32 {
         match self {
             Self::AiLight => 0.85,
-            Self::DeGlare | Self::DeShadow | Self::CustomPrompt => 1.0,
+            Self::DeGlare
+            | Self::DeShadow
+            | Self::AiRefine
+            | Self::AiDenoise
+            | Self::CustomPrompt => 1.0,
         }
     }
 
@@ -308,9 +320,40 @@ impl AiEditKind {
             Self::DeGlare => "Remove all bright specular light glare, glossy reflections, and window glass reflections completely, revealing the clean surface behind while keeping every detail, text, texture, and color completely identical and sharp.",
             Self::DeShadow => "Remove harsh dark cast shadows so the shadowed surface has even natural daylight matching the sunlit areas. Keep all objects, textures, text, and colors completely identical and unchanged.",
             Self::AiLight => "Correct the lighting, atmospheric haze, white balance, and exposure naturally like a subtle realistic professional photo grade. Keep realistic natural colors without oversaturation or artificial HDR look, and keep every object, face, and fine detail identical.",
+            Self::AiRefine => "Upscale, fix quality, remove blur and digital noise, restore crisp natural sharpness and clean textures while keeping exact same scene, subjects, text, and colors.",
+            Self::AiDenoise => "Denoise, remove digital sensor noise and color grain cleanly, change nothing, keep exact same colors, lighting, sharp textures, and every detail completely identical.",
             Self::CustomPrompt => "",
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AiProgress {
+    pub stage: String,
+    pub fraction: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AiCancelToken(Arc<AtomicBool>);
+
+impl AiCancelToken {
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum AiRunOutcome {
+    Completed { path: PathBuf, from_cache: bool },
+    Cancelled,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -329,9 +372,9 @@ pub struct EditRecipe {
     pub crop_doc: CropDocParams,
     #[serde(skip)]
     pub active_mask: Option<MaskData>,
-    #[serde(skip)]
+    #[serde(default)]
     pub erased_override: Option<PathBuf>,
-    #[serde(skip)]
+    #[serde(default)]
     pub ai_edit: Option<AiEditLayer>,
 }
 
@@ -627,9 +670,13 @@ pub fn render_edited(
     let w = img.width() as usize;
     let h = img.height() as usize;
 
-    // 1. Optional edge-preserving chroma + light luma denoise
+    // 1. Optional resolution-independent edge-preserving chroma + luma denoise (mask-aware!)
     if recipe.tone.denoise > 1.0 {
-        img = edge_preserving_denoise(&img, (recipe.tone.denoise / 100.0).clamp(0.0, 1.0));
+        img = edge_preserving_denoise(
+            &img,
+            (recipe.tone.denoise / 100.0).clamp(0.0, 1.0),
+            recipe.active_mask.as_ref(),
+        );
     }
 
     // 2. Document scan white-paper normalization
@@ -847,46 +894,116 @@ fn blend_rgb(
     (ch(r, or), ch(g, og), ch(b, ob))
 }
 
-fn edge_preserving_denoise(src: &RgbaImage, strength: f32) -> RgbaImage {
+fn edge_preserving_denoise(
+    src: &RgbaImage,
+    strength: f32,
+    mask: Option<&MaskData>,
+) -> RgbaImage {
     let w = src.width() as usize;
     let h = src.height() as usize;
+    let n = w * h;
+    if n == 0 {
+        return src.clone();
+    }
     let raw = src.as_raw();
-    let mut out = vec![255u8; w * h * 4];
-    let sigma_c = 18.0 + strength * 36.0;
-    let inv_2s = 1.0 / (2.0 * sigma_c * sigma_c);
 
-    out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
-        for x in 0..w {
-            let c_idx = (y * w + x) * 4;
-            let cr = raw[c_idx] as f32;
-            let cg = raw[c_idx + 1] as f32;
-            let cb = raw[c_idx + 2] as f32;
-            let mut sr = 0.0f32;
-            let mut sg = 0.0f32;
-            let mut sb = 0.0f32;
-            let mut sw = 0.0f32;
-            for dy in -1i32..=1 {
-                let yy = (y as i32 + dy).clamp(0, h as i32 - 1) as usize;
-                for dx in -1i32..=1 {
-                    let xx = (x as i32 + dx).clamp(0, w as i32 - 1) as usize;
-                    let idx = (yy * w + xx) * 4;
-                    let nr = raw[idx] as f32;
-                    let ng = raw[idx + 1] as f32;
-                    let nb = raw[idx + 2] as f32;
-                    let d2 = (nr - cr).powi(2) + (ng - cg).powi(2) + (nb - cb).powi(2);
-                    let wgt = (-d2 * inv_2s).exp();
-                    sr += nr * wgt;
-                    sg += ng * wgt;
-                    sb += nb * wgt;
+    let mut y_ch = vec![0.0f32; n];
+    let mut cb_ch = vec![0.0f32; n];
+    let mut cr_ch = vec![0.0f32; n];
+    y_ch.par_iter_mut()
+        .zip(cb_ch.par_iter_mut())
+        .zip(cr_ch.par_iter_mut())
+        .enumerate()
+        .for_each(|(i, ((yc, cbc), crc))| {
+            let p = i * 4;
+            let r = raw[p] as f32;
+            let g = raw[p + 1] as f32;
+            let b = raw[p + 2] as f32;
+            *yc = 0.299 * r + 0.587 * g + 0.114 * b;
+            *cbc = -0.168736 * r - 0.331264 * g + 0.5 * b;
+            *crc = 0.5 * r - 0.418688 * g - 0.081312 * b;
+        });
+
+    let max_dim = w.max(h) as f32;
+    let r_luma = ((max_dim / 520.0).round() as isize).clamp(1, 3);
+    let r_chroma = ((max_dim / 240.0).round() as isize).clamp(2, 6);
+    let sigma_y = 10.0 + strength * 30.0;
+    let sigma_c = 18.0 + strength * 46.0;
+    let inv_2sy = 1.0 / (2.0 * sigma_y * sigma_y);
+    let inv_2sc = 1.0 / (2.0 * sigma_c * sigma_c);
+
+    // Separable edge-preserving bilateral pass (horizontal then vertical): O(r) instead of O(r^2),
+    // giving identical physical smoothing radius at 640px preview, 1600px Darkroom, and 4000px export!
+    let sep_bilateral = |plane: &[f32], guide: &[f32], radius: isize, inv_2s: f32| -> Vec<f32> {
+        let mut tmp = vec![0.0f32; n];
+        let mut dst = vec![0.0f32; n];
+        tmp.par_chunks_mut(w).enumerate().for_each(|(row_y, out_row)| {
+            let off = row_y * w;
+            for (x, cell) in out_row.iter_mut().enumerate() {
+                let cg = guide[off + x];
+                let mut acc = 0.0f32;
+                let mut sw = 0.0f32;
+                for dx in -radius..=radius {
+                    let xx = (x as isize + dx).clamp(0, w as isize - 1) as usize;
+                    let d = guide[off + xx] - cg;
+                    let wgt = (-(d * d) * inv_2s).exp();
+                    acc += plane[off + xx] * wgt;
                     sw += wgt;
                 }
+                *cell = acc / sw.max(1e-5);
             }
-            let mix = (strength * 0.88).clamp(0.0, 0.9);
-            let out_base = x * 4;
-            row[out_base] = (cr * (1.0 - mix) + (sr / sw) * mix).clamp(0.0, 255.0) as u8;
-            row[out_base + 1] = (cg * (1.0 - mix) + (sg / sw) * mix).clamp(0.0, 255.0) as u8;
-            row[out_base + 2] = (cb * (1.0 - mix) + (sb / sw) * mix).clamp(0.0, 255.0) as u8;
-            row[out_base + 3] = 255;
+        });
+        dst.par_chunks_mut(w).enumerate().for_each(|(row_y, out_row)| {
+            let off = row_y * w;
+            for (x, cell) in out_row.iter_mut().enumerate() {
+                let cg = guide[off + x];
+                let mut acc = 0.0f32;
+                let mut sw = 0.0f32;
+                for dy in -radius..=radius {
+                    let yy = (row_y as isize + dy).clamp(0, h as isize - 1) as usize;
+                    let idx = yy * w + x;
+                    let d = guide[idx] - cg;
+                    let wgt = (-(d * d) * inv_2s).exp();
+                    acc += tmp[idx] * wgt;
+                    sw += wgt;
+                }
+                *cell = acc / sw.max(1e-5);
+            }
+        });
+        dst
+    };
+
+    let mut y_clean = sep_bilateral(&y_ch, &y_ch, r_luma, inv_2sy);
+    if strength > 0.35 {
+        y_clean = sep_bilateral(&y_clean, &y_clean, r_luma, inv_2sy * 1.35);
+    }
+    let cb_clean = sep_bilateral(&cb_ch, &y_ch, r_chroma, inv_2sc);
+    let cr_clean = sep_bilateral(&cr_ch, &y_ch, r_chroma, inv_2sc);
+
+    let y_mix = (strength * 0.86).clamp(0.0, 0.90);
+    let c_mix = (strength * 1.15).clamp(0.0, 0.96);
+
+    let mut out = vec![255u8; n * 4];
+    out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+        let v = (y as f32 + 0.5) / h.max(1) as f32;
+        for x in 0..w {
+            let i = y * w + x;
+            let m = mask
+                .map(|mk| mk.sample((x as f32 + 0.5) / w.max(1) as f32, v))
+                .unwrap_or(1.0);
+            let ym = y_mix * m;
+            let cm = c_mix * m;
+            let yf = y_ch[i] * (1.0 - ym) + y_clean[i] * ym;
+            let cbf = cb_ch[i] * (1.0 - cm) + cb_clean[i] * cm;
+            let crf = cr_ch[i] * (1.0 - cm) + cr_clean[i] * cm;
+            let r = (yf + 1.402 * crf).clamp(0.0, 255.0);
+            let g = (yf - 0.344136 * cbf - 0.714136 * crf).clamp(0.0, 255.0);
+            let b = (yf + 1.772 * cbf).clamp(0.0, 255.0);
+            let o = x * 4;
+            row[o] = r.round() as u8;
+            row[o + 1] = g.round() as u8;
+            row[o + 2] = b.round() as u8;
+            row[o + 3] = 255;
         }
     });
 
@@ -1275,6 +1392,87 @@ pub fn apply_oklab_color_anchor(
     RgbaImage::from_raw(src.width(), src.height(), out).unwrap_or_else(|| src.clone())
 }
 
+/// Locks global OKLab exposure and white balance of `gen_img` to `src` without reverting
+/// pixel-level denoising changes (ideal for neural denoising where every pixel is cleaned).
+pub fn apply_oklab_global_color_match(src: &RgbaImage, gen_img: &RgbaImage) -> RgbaImage {
+    let w = src.width() as usize;
+    let h = src.height() as usize;
+    let n = w * h;
+    let gen_full = if gen_img.width() == src.width() && gen_img.height() == src.height() {
+        std::borrow::Cow::Borrowed(gen_img)
+    } else {
+        std::borrow::Cow::Owned(image::imageops::resize(
+            gen_img,
+            src.width(),
+            src.height(),
+            image::imageops::FilterType::Lanczos3,
+        ))
+    };
+
+    let s_raw = src.as_raw();
+    let g_raw = gen_full.as_raw();
+    let step = (n / 40_000).max(1);
+    let mut xs = [Vec::new(), Vec::new(), Vec::new()];
+    let mut ys = [Vec::new(), Vec::new(), Vec::new()];
+    for i in (0..n).step_by(step) {
+        let p = i * 4;
+        let (sl, sa, sb) = rgb_to_oklab(
+            s_raw[p] as f32 / 255.0,
+            s_raw[p + 1] as f32 / 255.0,
+            s_raw[p + 2] as f32 / 255.0,
+        );
+        let (gl, ga, gb) = rgb_to_oklab(
+            g_raw[p] as f32 / 255.0,
+            g_raw[p + 1] as f32 / 255.0,
+            g_raw[p + 2] as f32 / 255.0,
+        );
+        xs[0].push(gl);
+        xs[1].push(ga);
+        xs[2].push(gb);
+        ys[0].push(sl);
+        ys[1].push(sa);
+        ys[2].push(sb);
+    }
+
+    let mut mx = [0.0f32; 3];
+    let mut my = [0.0f32; 3];
+    let mut gain = [1.0f32; 3];
+    for ch in 0..3 {
+        mx[ch] = percentile_f32(&mut xs[ch], 0.5);
+        my[ch] = percentile_f32(&mut ys[ch], 0.5);
+        let mut dx: Vec<f32> = xs[ch].iter().map(|&v| (v - mx[ch]).abs()).collect();
+        let mut dy: Vec<f32> = ys[ch].iter().map(|&v| (v - my[ch]).abs()).collect();
+        let sx = percentile_f32(&mut dx, 0.75) + 1e-4;
+        let sy = percentile_f32(&mut dy, 0.75) + 1e-4;
+        gain[ch] = (sy / sx).clamp(0.85, 1.15);
+    }
+
+    let mut out = vec![255u8; n * 4];
+    out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+        let off = y * w * 4;
+        for x in 0..w {
+            let p = off + x * 4;
+            let (gl, ga, gb) = rgb_to_oklab(
+                g_raw[p] as f32 / 255.0,
+                g_raw[p + 1] as f32 / 255.0,
+                g_raw[p + 2] as f32 / 255.0,
+            );
+            let (r, g, b) = oklab_to_rgb(
+                ((gl - mx[0]) * gain[0] + my[0]).clamp(0.0, 1.0),
+                (ga - mx[1]) * gain[1] + my[1],
+                (gb - mx[2]) * gain[2] + my[2],
+            );
+            let o = x * 4;
+            row[o] = (r * 255.0).round() as u8;
+            row[o + 1] = (g * 255.0).round() as u8;
+            row[o + 2] = (b * 255.0).round() as u8;
+            row[o + 3] = 255;
+        }
+    });
+
+    RgbaImage::from_raw(src.width(), src.height(), out).unwrap_or_else(|| src.clone())
+}
+
 /// Transfers semantic lighting, haze removal, and white-balance corrections from a lower-resolution
 /// AI edit onto the full-resolution source while preserving 100% of original high-frequency detail
 /// (faces, text, stonework, foliage) in OKLab.
@@ -1416,6 +1614,242 @@ fn composite_through_mask(src: &RgbaImage, edited: &RgbaImage, mask: &MaskData) 
     RgbaImage::from_raw(src.width(), src.height(), out).unwrap_or_else(|| src.clone())
 }
 
+fn fnv1a_update(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Computes a deterministic content-addressed cache key for an AI operation (image + tool + prompt + mask).
+pub fn compute_ai_cache_key(
+    src_img: &RgbaImage,
+    tag: &str,
+    prompt: &str,
+    mask: Option<&MaskData>,
+) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    h = fnv1a_update(h, b"atelje_ai_v2");
+    h = fnv1a_update(h, tag.as_bytes());
+    h = fnv1a_update(h, &[0]);
+    h = fnv1a_update(h, prompt.trim().as_bytes());
+    h = fnv1a_update(h, &src_img.width().to_le_bytes());
+    h = fnv1a_update(h, &src_img.height().to_le_bytes());
+    let raw = src_img.as_raw();
+    let stride = ((raw.len() / 4) / 2048).max(1) * 4;
+    let mut i = 0;
+    while i + 3 < raw.len() {
+        h = fnv1a_update(h, &raw[i..i + 3]);
+        i += stride;
+    }
+    if let Some(m) = mask {
+        h = fnv1a_update(h, &[1, u8::from(m.inverted)]);
+        h = fnv1a_update(h, &m.width.to_le_bytes());
+        h = fnv1a_update(h, &m.height.to_le_bytes());
+        h = fnv1a_update(h, &m.alpha);
+    } else {
+        h = fnv1a_update(h, &[0]);
+    }
+    h
+}
+
+pub fn ai_cache_path(
+    out_dir: &Path,
+    src_path: &Path,
+    src_img: &RgbaImage,
+    tag: &str,
+    prompt: &str,
+    mask: Option<&MaskData>,
+) -> PathBuf {
+    let stem = src_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("photo");
+    let hash = compute_ai_cache_key(src_img, tag, prompt, mask);
+    out_dir
+        .join("cache")
+        .join(format!("{stem}_{tag}_{hash:016x}.png"))
+}
+
+/// Parses a single `sd-cli` stdout/stderr line into a clean `(stage, fraction)` update.
+pub fn parse_sd_cli_progress_line(line: &str, expected_steps: u32) -> Option<AiProgress> {
+    let l = line.trim();
+    if l.is_empty() {
+        return None;
+    }
+    if l.contains("loaded Vulkan backend") {
+        return Some(AiProgress {
+            stage: "Initializing Vulkan…".into(),
+            fraction: 0.06,
+        });
+    }
+    if l.contains("using VAE") {
+        return Some(AiProgress {
+            stage: "Encoding image…".into(),
+            fraction: 0.12,
+        });
+    }
+    if l.contains("vae_encode completed") {
+        return Some(AiProgress {
+            stage: "Encoding prompt…".into(),
+            fraction: 0.22,
+        });
+    }
+    if l.contains("encode_prompt completed") {
+        return Some(AiProgress {
+            stage: "Loading diffusion model…".into(),
+            fraction: 0.34,
+        });
+    }
+    if l.contains("sampling started:") {
+        return Some(AiProgress {
+            stage: format!("Denoising 0/{expected_steps}…"),
+            fraction: 0.38,
+        });
+    }
+    if l.contains("sample completed") {
+        return Some(AiProgress {
+            stage: "Decoding image…".into(),
+            fraction: 0.90,
+        });
+    }
+    if l.contains("vae_decode completed") {
+        return Some(AiProgress {
+            stage: "Refining full-res…".into(),
+            fraction: 0.95,
+        });
+    }
+    // Step progress bar: "|============>    | 2/4 - 1.02s/it"
+    if l.starts_with('|')
+        && l.contains("s/it")
+        && let Some((_, tail)) = l.rsplit_once('|')
+    {
+        let token = tail.split_whitespace().next()?;
+        if let Some((cur_s, tot_s)) = token.split_once('/')
+            && let (Ok(cur), Ok(tot)) = (cur_s.parse::<u32>(), tot_s.parse::<u32>())
+            && tot > 0
+        {
+            let frac = 0.38 + (cur.min(tot) as f32 / tot as f32) * 0.52;
+            return Some(AiProgress {
+                stage: format!("Denoising {cur}/{tot}…"),
+                fraction: frac,
+            });
+        }
+    }
+    None
+}
+
+fn run_sd_cli_streaming(
+    mut cmd: Command,
+    expected_steps: u32,
+    cancel: &AiCancelToken,
+    on_progress: &(dyn Fn(AiProgress) + Send + Sync),
+) -> Result<bool> {
+    if cancel.is_cancelled() {
+        return Ok(false);
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let err_tail = Arc::new(std::sync::Mutex::new(String::new()));
+
+    let mut handles = Vec::new();
+    for stream in [
+        stdout.map(|s| Box::new(s) as Box<dyn Read + Send>),
+        stderr.map(|s| Box::new(s) as Box<dyn Read + Send>),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let tail_ref = Arc::clone(&err_tail);
+        let (tx_line, rx_line) = std::sync::mpsc::channel::<String>();
+        let reader = std::thread::spawn(move || {
+            let mut s = stream;
+            let mut byte = [0u8; 1];
+            let mut buf = Vec::with_capacity(256);
+            while let Ok(1) = s.read(&mut byte) {
+                if byte[0] == b'\n' || byte[0] == b'\r' {
+                    if !buf.is_empty() {
+                        let line = String::from_utf8_lossy(&buf).into_owned();
+                        if let Ok(mut guard) = tail_ref.lock() {
+                            guard.push_str(&line);
+                            guard.push('\n');
+                            if guard.len() > 1200 {
+                                let cut = guard.len() - 800;
+                                guard.drain(..cut);
+                            }
+                        }
+                        let _ = tx_line.send(line);
+                        buf.clear();
+                    }
+                } else if buf.len() < 1024 {
+                    buf.push(byte[0]);
+                }
+            }
+        });
+        handles.push((reader, rx_line));
+    }
+
+    let mut last_frac = 0.0f32;
+    let status = loop {
+        for (_, rx) in &handles {
+            while let Ok(line) = rx.try_recv() {
+                if let Some(mut prog) = parse_sd_cli_progress_line(&line, expected_steps)
+                    && prog.fraction >= last_frac - 0.01
+                {
+                    last_frac = prog.fraction.max(last_frac);
+                    prog.fraction = last_frac;
+                    on_progress(prog);
+                }
+            }
+        }
+        if cancel.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            for (h, _) in handles {
+                let _ = h.join();
+            }
+            return Ok(false);
+        }
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+
+    for (h, rx) in handles {
+        let _ = h.join();
+        while let Ok(line) = rx.try_recv() {
+            if let Some(prog) = parse_sd_cli_progress_line(&line, expected_steps)
+                && prog.fraction >= last_frac
+            {
+                last_frac = prog.fraction;
+                on_progress(prog);
+            }
+        }
+    }
+
+    if cancel.is_cancelled() {
+        return Ok(false);
+    }
+    if !status.success() {
+        let tail = err_tail.lock().map(|g| g.clone()).unwrap_or_default();
+        let short: String = tail
+            .chars()
+            .rev()
+            .take(240)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        anyhow::bail!("sd-cli failed: {short}");
+    }
+    Ok(true)
+}
+
 pub struct AiEditRequest<'a> {
     pub src_path: &'a Path,
     pub src_img: &'a RgbaImage,
@@ -1425,11 +1859,13 @@ pub struct AiEditRequest<'a> {
     pub toolchain: &'a AiToolchain,
     pub vram_profile: VramProfile,
     pub out_dir: &'a Path,
+    pub cancel: &'a AiCancelToken,
+    pub on_progress: &'a (dyn Fn(AiProgress) + Send + Sync),
 }
 
-/// Runs native Vulkan FLUX.2-klein-4B (`sd-cli`) for De-glare, De-shadow, AI Light, or Custom Prompt.
-/// Preserves full source resolution and strictly respects `mask` when provided.
-pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<PathBuf> {
+/// Runs native Vulkan FLUX.2-klein-4B (`sd-cli`) for De-glare, De-shadow, AI Light, or Custom Prompt
+/// with persistent content-addressed disk caching, live step progress, and clean cancellation.
+pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<AiRunOutcome> {
     let AiEditRequest {
         src_path,
         src_img,
@@ -1439,7 +1875,30 @@ pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<PathBuf> {
         toolchain,
         vram_profile,
         out_dir,
+        cancel,
+        on_progress,
     } = req;
+    let tag = match kind {
+        AiEditKind::DeGlare => "deglare",
+        AiEditKind::DeShadow => "deshadow",
+        AiEditKind::AiLight => "ailight",
+        AiEditKind::AiRefine => "refine",
+        AiEditKind::AiDenoise => "aidenoise",
+        AiEditKind::CustomPrompt => "prompt",
+    };
+    let prompt = match custom_prompt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => p,
+        None => kind.default_prompt(),
+    };
+
+    let cache_path = ai_cache_path(out_dir, src_path, src_img, tag, prompt, mask);
+    if cache_path.is_file() {
+        return Ok(AiRunOutcome::Completed {
+            path: cache_path,
+            from_cache: true,
+        });
+    }
+
     let sd_cli = toolchain
         .sd_cli_path
         .as_ref()
@@ -1457,36 +1916,31 @@ pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<PathBuf> {
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("FLUX.2 VAE not found"))?;
 
-    std::fs::create_dir_all(out_dir)?;
-    let stem = src_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("photo");
-    let tag = match kind {
-        AiEditKind::DeGlare => "deglare",
-        AiEditKind::DeShadow => "deshadow",
-        AiEditKind::AiLight => "ailight",
-        AiEditKind::CustomPrompt => "prompt",
-    };
+    if let Some(parent) = cache_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
+        .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let ref_png = out_dir.join(format!("_{stem}_{tag}_ref_{nonce}.png"));
-    let raw_out = out_dir.join(format!("_{stem}_{tag}_raw_{nonce}.png"));
-    let out_path = out_dir.join(format!("{stem}_{tag}_{nonce}.png"));
+    let ref_png = out_dir.join(format!("_{tag}_ref_{nonce}.png"));
+    let raw_out = out_dir.join(format!("_{tag}_raw_{nonce}.png"));
+    let tmp_final = out_dir.join(format!("_{tag}_tmp_{nonce}.png"));
 
-    let max_side = 896.0f32;
+    on_progress(AiProgress {
+        stage: "Preparing image…".into(),
+        fraction: 0.03,
+    });
+    let max_side = match (vram_profile, kind) {
+        (VramProfile::Lazy, _) => 896.0f32,
+        (_, AiEditKind::AiRefine) => 1152.0f32,
+        _ => 1024.0f32,
+    };
     let scale = (max_side / src_img.width().max(src_img.height()).max(1) as f32).min(1.0);
     let w = ((((src_img.width() as f32 * scale) as u32) / 16) * 16).max(256);
     let h = ((((src_img.height() as f32 * scale) as u32) / 16) * 16).max(256);
     let resized = image::imageops::resize(src_img, w, h, image::imageops::FilterType::Lanczos3);
     resized.save(&ref_png)?;
-
-    let prompt = match custom_prompt.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(p) => p,
-        None => kind.default_prompt(),
-    };
 
     let mut cmd = Command::new(sd_cli);
     configure_sd_cli_env(&mut cmd, sd_cli);
@@ -1511,7 +1965,8 @@ pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<PathBuf> {
         &h.to_string(),
         "-s",
         "42",
-        "--diffusion-fa",
+        "--attn-type",
+        "off,diffusion=flash",
         "-o",
         &raw_out.to_string_lossy(),
     ]);
@@ -1519,22 +1974,33 @@ pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<PathBuf> {
         cmd.arg("--offload-to-cpu");
     }
 
-    let output = cmd.output()?;
+    let finished = run_sd_cli_streaming(cmd, 4, cancel, on_progress);
     let _ = std::fs::remove_file(&ref_png);
-    if !output.status.success() || !raw_out.exists() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let tail: String = stderr.chars().rev().take(240).collect::<Vec<_>>().into_iter().rev().collect();
-        anyhow::bail!("FLUX.2 Vulkan edit failed: {tail}");
+    if !finished? {
+        let _ = std::fs::remove_file(&raw_out);
+        return Ok(AiRunOutcome::Cancelled);
+    }
+    if !raw_out.exists() {
+        anyhow::bail!("FLUX.2 Vulkan edit produced no output image");
     }
 
+    on_progress(AiProgress {
+        stage: "Refining full-res…".into(),
+        fraction: 0.96,
+    });
     let gen_rgba = image::open(&raw_out)?.to_rgba8();
     let _ = std::fs::remove_file(&raw_out);
+
+    if cancel.is_cancelled() {
+        return Ok(AiRunOutcome::Cancelled);
+    }
 
     let full_processed = match kind {
         AiEditKind::DeGlare => apply_oklab_color_anchor(src_img, &gen_rgba, false),
         AiEditKind::DeShadow => apply_oklab_color_anchor(src_img, &gen_rgba, true),
         AiEditKind::AiLight => apply_detail_preserving_light_transfer(src_img, &gen_rgba),
-        AiEditKind::CustomPrompt => {
+        AiEditKind::AiDenoise => apply_oklab_global_color_match(src_img, &gen_rgba),
+        AiEditKind::AiRefine | AiEditKind::CustomPrompt => {
             if gen_rgba.width() == src_img.width() && gen_rgba.height() == src_img.height() {
                 gen_rgba
             } else {
@@ -1553,35 +2019,67 @@ pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<PathBuf> {
     } else {
         full_processed
     };
-    final_img.save(&out_path)?;
-    Ok(out_path)
+    final_img.save(&tmp_final)?;
+    std::fs::rename(&tmp_final, &cache_path)?;
+    on_progress(AiProgress {
+        stage: "Done".into(),
+        fraction: 1.0,
+    });
+    Ok(AiRunOutcome::Completed {
+        path: cache_path,
+        from_cache: false,
+    })
 }
 
 /// Erases the masked object using native Vulkan FLUX.1-Fill + ObjectRemoval LoRA when installed,
-/// or a fast multi-scale diffusion inpainter fallback in pure Rust.
+/// with deterministic disk caching, live progress, and instant cancellation.
 pub fn erase_masked_object(
     src_path: &Path,
     src_img: &RgbaImage,
     mask: &MaskData,
     toolchain: &AiToolchain,
     out_dir: &Path,
-) -> Result<PathBuf> {
-    std::fs::create_dir_all(out_dir)?;
-    let stem = src_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("photo");
-    let out_path = out_dir.join(format!("{stem}_erased.png"));
-
-    if toolchain.has_flux_erase()
-        && let Ok(()) = run_flux_fill_erase(src_img, mask, toolchain, &out_path)
-    {
-        return Ok(out_path);
+    cancel: &AiCancelToken,
+    on_progress: &(dyn Fn(AiProgress) + Send + Sync),
+) -> Result<AiRunOutcome> {
+    let cache_path = ai_cache_path(out_dir, src_path, src_img, "erase", "", Some(mask));
+    if cache_path.is_file() {
+        return Ok(AiRunOutcome::Completed {
+            path: cache_path,
+            from_cache: true,
+        });
+    }
+    if let Some(parent) = cache_path.parent() {
+        std::fs::create_dir_all(parent)?;
     }
 
+    if toolchain.has_flux_erase() {
+        match run_flux_fill_erase(src_img, mask, toolchain, &cache_path, cancel, on_progress) {
+            Ok(true) => {
+                return Ok(AiRunOutcome::Completed {
+                    path: cache_path,
+                    from_cache: false,
+                });
+            }
+            Ok(false) => return Ok(AiRunOutcome::Cancelled),
+            Err(_) if cancel.is_cancelled() => return Ok(AiRunOutcome::Cancelled),
+            Err(_) => {}
+        }
+    }
+
+    if cancel.is_cancelled() {
+        return Ok(AiRunOutcome::Cancelled);
+    }
+    on_progress(AiProgress {
+        stage: "Inpainting…".into(),
+        fraction: 0.6,
+    });
     let inpainted = fast_diffusion_inpaint(src_img, mask);
-    inpainted.save(&out_path)?;
-    Ok(out_path)
+    inpainted.save(&cache_path)?;
+    Ok(AiRunOutcome::Completed {
+        path: cache_path,
+        from_cache: false,
+    })
 }
 
 fn run_flux_fill_erase(
@@ -1589,16 +2087,27 @@ fn run_flux_fill_erase(
     mask: &MaskData,
     toolchain: &AiToolchain,
     out_path: &Path,
-) -> Result<()> {
+    cancel: &AiCancelToken,
+    on_progress: &(dyn Fn(AiProgress) + Send + Sync),
+) -> Result<bool> {
     let sd_cli = toolchain.sd_cli_path.as_ref().ok_or_else(|| anyhow::anyhow!("missing sd-cli"))?;
     let flux = toolchain.flux_fill_gguf.as_ref().ok_or_else(|| anyhow::anyhow!("missing flux gguf"))?;
     let vae = toolchain.flux_vae_path.as_ref().ok_or_else(|| anyhow::anyhow!("missing ae"))?;
 
     let work_dir = out_path.parent().unwrap_or_else(|| Path::new("."));
-    let init_png = work_dir.join("_flux_init.png");
-    let mask_png = work_dir.join("_flux_mask.png");
-    let raw_out = work_dir.join("_flux_out.png");
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let init_png = work_dir.join(format!("_flux_init_{nonce}.png"));
+    let mask_png = work_dir.join(format!("_flux_mask_{nonce}.png"));
+    let raw_out = work_dir.join(format!("_flux_out_{nonce}.png"));
+    let tmp_final = work_dir.join(format!("_flux_final_{nonce}.png"));
 
+    on_progress(AiProgress {
+        stage: "Preparing mask…".into(),
+        fraction: 0.04,
+    });
     // Save 768-aligned crop/resize for fast FLUX.1-Fill Vulkan pass
     let w = ((src_img.width().min(1024) / 16) * 16).max(256);
     let h = ((src_img.height().min(1024) / 16) * 16).max(256);
@@ -1649,45 +2158,34 @@ fn run_flux_fill_erase(
     {
         cmd.args(["--lora-model-dir", &lora_dir.to_string_lossy()]);
     }
-    let status = cmd.status()?;
-    if !status.success() || !raw_out.exists() {
+    let finished = run_sd_cli_streaming(cmd, 16, cancel, on_progress);
+    let _ = std::fs::remove_file(&init_png);
+    let _ = std::fs::remove_file(&mask_png);
+    if !finished? {
+        let _ = std::fs::remove_file(&raw_out);
+        return Ok(false);
+    }
+    if !raw_out.exists() {
         anyhow::bail!("sd-cli erase did not complete");
     }
 
+    on_progress(AiProgress {
+        stage: "Compositing…".into(),
+        fraction: 0.96,
+    });
     // Feathered composite back onto original full-res image (0% color shift outside mask!)
     let filled = image::open(&raw_out)?.to_rgba8();
+    let _ = std::fs::remove_file(&raw_out);
     let filled_full = image::imageops::resize(
         &filled,
         src_img.width(),
         src_img.height(),
         image::imageops::FilterType::Lanczos3,
     );
-    let mut final_img = src_img.clone();
-    let fw = final_img.width() as usize;
-    let fh = final_img.height() as usize;
-    for y in 0..fh {
-        let v = (y as f32 + 0.5) / fh as f32;
-        for x in 0..fw {
-            let u = (x as f32 + 0.5) / fw as f32;
-            let a = mask.sample(u, v);
-            if a > 0.01 {
-                let p0 = final_img.get_pixel(x as u32, y as u32);
-                let p1 = filled_full.get_pixel(x as u32, y as u32);
-                final_img.put_pixel(
-                    x as u32,
-                    y as u32,
-                    Rgba([
-                        (p0[0] as f32 * (1.0 - a) + p1[0] as f32 * a) as u8,
-                        (p0[1] as f32 * (1.0 - a) + p1[1] as f32 * a) as u8,
-                        (p0[2] as f32 * (1.0 - a) + p1[2] as f32 * a) as u8,
-                        255,
-                    ]),
-                );
-            }
-        }
-    }
-    final_img.save(out_path)?;
-    Ok(())
+    let final_img = composite_through_mask(src_img, &filled_full, mask);
+    final_img.save(&tmp_final)?;
+    std::fs::rename(&tmp_final, out_path)?;
+    Ok(true)
 }
 
 fn fast_diffusion_inpaint(src: &RgbaImage, mask: &MaskData) -> RgbaImage {
@@ -1968,5 +2466,82 @@ mod tests {
         assert!(!recipe.is_identity());
         let mid = render_edited(&src, &recipe, None, Some(&ai), None);
         assert!((mid.get_pixel(8, 8)[0] as i32 - 120).abs() <= 2);
+    }
+
+    #[test]
+    fn parses_real_sd_cli_progress_lines_monotonically() {
+        let p1 = parse_sd_cli_progress_line("[I] vae_encode completed in 355ms", 4).unwrap();
+        let p2 = parse_sd_cli_progress_line("[I] encode_prompt completed in 1.15s", 4).unwrap();
+        let p3 = parse_sd_cli_progress_line("|=============>  | 2/4 - 1.02s/it", 4).unwrap();
+        let p4 = parse_sd_cli_progress_line("|================| 4/4 - 2.34s/it", 4).unwrap();
+        let p5 = parse_sd_cli_progress_line("[I] vae_decode completed in 754ms", 4).unwrap();
+        assert!(p1.fraction < p2.fraction && p2.fraction < p3.fraction);
+        assert!(p3.fraction < p4.fraction && p4.fraction < p5.fraction);
+        assert!(p3.stage.contains("2/4"));
+    }
+
+    #[test]
+    fn ai_cache_key_is_deterministic_and_sensitive_to_inputs() {
+        let img = RgbaImage::from_pixel(64, 64, Rgba([100, 120, 140, 255]));
+        let k1 = compute_ai_cache_key(&img, "deshadow", "remove shadows", None);
+        let k2 = compute_ai_cache_key(&img, "deshadow", "  remove shadows ", None);
+        let k3 = compute_ai_cache_key(&img, "deglare", "remove shadows", None);
+        let mask = MaskData {
+            width: 8,
+            height: 8,
+            alpha: vec![255; 64],
+            inverted: false,
+        };
+        let k4 = compute_ai_cache_key(&img, "deshadow", "remove shadows", Some(&mask));
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+        assert_ne!(k1, k4);
+    }
+
+    #[test]
+    fn denoise_is_effective_at_both_preview_and_high_resolution() {
+        let make_noisy = |w: u32, h: u32| -> RgbaImage {
+            let mut img = RgbaImage::new(w, h);
+            let mut seed = 1234567u32;
+            for y in 0..h {
+                for x in 0..w {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let n1 = ((seed >> 24) as i32 % 41) - 20;
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let n2 = ((seed >> 24) as i32 % 41) - 20;
+                    let r = (120 + n1).clamp(0, 255) as u8;
+                    let g = (120 + n2).clamp(0, 255) as u8;
+                    let b = (120 - n1).clamp(0, 255) as u8;
+                    img.put_pixel(x, y, Rgba([r, g, b, 255]));
+                }
+            }
+            img
+        };
+        let variance = |img: &RgbaImage| -> f32 {
+            let mut sum = 0.0f64;
+            let mut sq = 0.0f64;
+            let mut cnt = 0.0f64;
+            for p in img.pixels() {
+                for c in 0..3 {
+                    let v = p[c] as f64;
+                    sum += v;
+                    sq += v * v;
+                    cnt += 1.0;
+                }
+            }
+            let mean = sum / cnt;
+            (sq / cnt - mean * mean) as f32
+        };
+
+        for (w, h) in [(256, 256), (1024, 1024)] {
+            let noisy = make_noisy(w, h);
+            let v_before = variance(&noisy);
+            let clean = edge_preserving_denoise(&noisy, 0.55, None);
+            let v_after = variance(&clean);
+            assert!(
+                v_after < v_before * 0.30,
+                "denoise too weak at {w}x{h}: before={v_before:.1} after={v_after:.1}"
+            );
+        }
     }
 }

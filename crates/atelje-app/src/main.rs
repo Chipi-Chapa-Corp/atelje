@@ -164,5 +164,6 @@ fn main() -> Result<()> {
         .expect("failed opening Atelje window");
     });
 
+    atelje_core::shutdown_ai_server();
     Ok(())
 }

@@ -5,14 +5,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use atelje_core::{
-    AdbDevice, AiCancelToken, AiEditKind, AiEditLayer, AiEditRequest, AiProgress, AiRunOutcome,
-    AlbumDiskCache, CachedPhotoMeta, Config, DESCRIPTOR_DIM, DocScanMode, EditRecipe, GPhotosAlbum,
-    GPhotosClient, GpuInfo, HotkeyMap, HotkeyPreset, IssueKind, M3Scheme, MaskData, PhotoDecision,
-    PhotoItem, PhotoStack, SourceKind, SubfolderEntry, ThemeMode, VramProfile, WindowControlsMode,
-    ai_cache_path, analyze_thumbnail, apply_cull_to_trash, build_stacks, detect_adb_devices,
-    erase_masked_object, extract_seed_rgb, inspect_thumbnail, load_album_cache, render_edited,
-    rgba_to_bgra, run_flux2_ai_edit, sample_average_color, save_album_cache, save_album_state,
-    save_jpeg_preserving_metadata, scan_folder, scan_subfolders, segment_at_point, sync_adb_album,
+    AdbDevice, AiCancelToken, AiEditKind, AiEditLayer, AiEditRequest, AiModelChoice, AiProgress,
+    AiRunOutcome, AlbumDiskCache, CachedPhotoMeta, ComputeBackend, Config, DESCRIPTOR_DIM,
+    DocScanMode, EditRecipe, EraseRequest, GPhotosAlbum, GPhotosClient, GpuInfo, HotkeyMap,
+    HotkeyPreset, IssueKind, M3Scheme, MaskData, PhotoDecision, PhotoItem, PhotoStack, SourceKind,
+    SubfolderEntry, ThemeMode, VramProfile, WindowControlsMode, ai_cache_path, analyze_thumbnail,
+    apply_cull_to_trash, build_stacks, detect_adb_devices, erase_masked_object, extract_seed_rgb,
+    inspect_thumbnail, load_album_cache, render_edited, rgba_to_bgra, run_flux2_ai_edit,
+    sample_average_color, save_album_cache, save_album_state, save_jpeg_preserving_metadata,
+    scan_folder, scan_subfolders, segment_at_point, shutdown_ai_server, sync_adb_album,
 };
 use gpui::{
     Context, FocusHandle, Focusable, KeyDownEvent, KeyUpEvent, RenderImage, ScrollDelta,
@@ -2390,6 +2391,9 @@ impl AteljeApp {
 
         let toolchain = self.config.ai.clone();
         let vram_profile = self.config.vram_profile;
+        let backend = self.config.compute_backend;
+        let ai_model = self.config.ai_model;
+        let warm_ai_server = self.config.warm_ai_server;
         let tx = self.tx.clone();
         self.ai_job_id = self.ai_job_id.wrapping_add(1);
         let job_id = self.ai_job_id;
@@ -2415,6 +2419,9 @@ impl AteljeApp {
                 mask: mask.as_ref(),
                 toolchain: &toolchain,
                 vram_profile,
+                backend,
+                ai_model,
+                warm_ai_server,
                 out_dir: &out_dir,
                 cancel: &cancel,
                 on_progress: &on_progress,
@@ -2476,6 +2483,8 @@ impl AteljeApp {
         });
         let path = self.photos[photo_idx].path.clone();
         let toolchain = self.config.ai.clone();
+        let backend = self.config.compute_backend;
+        let vram_profile = self.config.vram_profile;
         let out_dir = Config::data_dir().join("edits");
         let tx = self.tx.clone();
 
@@ -2484,15 +2493,17 @@ impl AteljeApp {
             let on_progress = move |progress: AiProgress| {
                 let _ = tx_prog.send(BgEvent::AiProgress { job_id, progress });
             };
-            let res = erase_masked_object(
-                &path,
-                &src,
-                &mask,
-                &toolchain,
-                &out_dir,
-                &cancel,
-                &on_progress,
-            )
+            let res = erase_masked_object(EraseRequest {
+                src_path: &path,
+                src_img: &src,
+                mask: &mask,
+                toolchain: &toolchain,
+                backend,
+                vram_profile,
+                out_dir: &out_dir,
+                cancel: &cancel,
+                on_progress: &on_progress,
+            })
             .map_err(|e| e.to_string());
             let _ = tx.send(BgEvent::EraseFinished {
                 job_id,
@@ -2649,7 +2660,44 @@ impl AteljeApp {
     }
 
     pub fn set_vram_profile(&mut self, profile: VramProfile, cx: &mut Context<Self>) {
-        self.config.vram_profile = profile;
+        if self.config.vram_profile != profile {
+            self.config.vram_profile = profile;
+            shutdown_ai_server();
+            let _ = self.config.save(&self.config_path);
+            cx.notify();
+        }
+    }
+
+    pub fn set_compute_backend(&mut self, backend: ComputeBackend, cx: &mut Context<Self>) {
+        if self.config.compute_backend != backend {
+            self.config.compute_backend = backend;
+            shutdown_ai_server();
+            let _ = self.config.save(&self.config_path);
+            cx.notify();
+        }
+    }
+
+    pub fn set_ai_model(&mut self, model: AiModelChoice, cx: &mut Context<Self>) {
+        if !self.config.ai.has_model(model) {
+            self.set_toast(
+                format!("{} GGUF weights not installed in HF cache yet", model.label()),
+                cx,
+            );
+            return;
+        }
+        if self.config.ai_model != model {
+            self.config.ai_model = model;
+            shutdown_ai_server();
+            let _ = self.config.save(&self.config_path);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_warm_ai_server(&mut self, cx: &mut Context<Self>) {
+        self.config.warm_ai_server = !self.config.warm_ai_server;
+        if !self.config.warm_ai_server {
+            shutdown_ai_server();
+        }
         let _ = self.config.save(&self.config_path);
         cx.notify();
     }

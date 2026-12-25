@@ -7,44 +7,166 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum VramProfile {
-    Lazy,
+    Potato,
+    #[serde(alias = "lazy")]
+    Eco,
     #[default]
-    Hybrid,
-    Speed,
+    #[serde(alias = "hybrid")]
+    Balanced,
+    Pro,
+    #[serde(alias = "speed")]
+    Monster,
 }
 
 impl VramProfile {
+    pub const ALL: [Self; 5] = [
+        Self::Potato,
+        Self::Eco,
+        Self::Balanced,
+        Self::Pro,
+        Self::Monster,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
-            Self::Lazy => "Eco",
-            Self::Hybrid => "Balanced",
-            Self::Speed => "Instant",
+            Self::Potato => "Potato",
+            Self::Eco => "Eco",
+            Self::Balanced => "Balanced",
+            Self::Pro => "Pro",
+            Self::Monster => "Monster",
+        }
+    }
+
+    pub fn vram_badge(self) -> &'static str {
+        match self {
+            Self::Potato => "<4 GB",
+            Self::Eco => "8 GB",
+            Self::Balanced => "16 GB",
+            Self::Pro => "24 GB",
+            Self::Monster => "48+ GB",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::Lazy => "1.5 GB VRAM — loads heavy erase model on demand, unloads right after",
-            Self::Hybrid => "6 GB VRAM — keeps fast tools ready; erase loads from OS disk cache",
-            Self::Speed => "13.5 GB VRAM — keeps all local AI models hot in VRAM for zero wait",
+            Self::Potato => "CPU / <4 GB — 640px offloaded Q4, zero background VRAM kept",
+            Self::Eco => "6–8 GB — 896px Q4_0 with CPU offload, unloads after 1 min idle",
+            Self::Balanced => "12–16 GB — 1024px warm engine + prompt cache, unloads after 5 min",
+            Self::Pro => "24 GB — 1280px eager warm engine, supports FLUX.2 9B / Qwen 2.1",
+            Self::Monster => "48–80 GB — up to 2048px pinned in VRAM permanently, zero unload",
         }
     }
 
-    pub fn estimated_gb(self) -> f32 {
+    pub fn max_edit_side(self, is_refine: bool) -> f32 {
+        match (self, is_refine) {
+            (Self::Potato, false) => 640.0,
+            (Self::Potato, true) => 768.0,
+            (Self::Eco, false) => 896.0,
+            (Self::Eco, true) => 1024.0,
+            (Self::Balanced, false) => 1024.0,
+            (Self::Balanced, true) => 1152.0,
+            (Self::Pro, false) => 1280.0,
+            (Self::Pro, true) => 1536.0,
+            (Self::Monster, false) => 1536.0,
+            (Self::Monster, true) => 2048.0,
+        }
+    }
+
+    pub fn offload_to_cpu(self) -> bool {
+        matches!(self, Self::Potato | Self::Eco)
+    }
+
+    pub fn prefers_q4(self) -> bool {
+        matches!(self, Self::Potato | Self::Eco)
+    }
+
+    pub fn eager_load(self) -> bool {
+        matches!(self, Self::Balanced | Self::Pro | Self::Monster)
+    }
+
+    pub fn weight_residency_ttl(self) -> i32 {
         match self {
-            Self::Lazy => 1.5,
-            Self::Hybrid => 6.3,
-            Self::Speed => 13.5,
+            Self::Potato => 0,
+            Self::Eco => 60,
+            Self::Balanced => 300,
+            Self::Pro => 900,
+            Self::Monster => -1,
+        }
+    }
+
+    pub fn sample_steps(self, base_steps: u32) -> u32 {
+        match self {
+            Self::Potato if base_steps >= 4 => base_steps - 1,
+            _ => base_steps,
         }
     }
 
     pub fn recommended_for_vram(vram_gb: f32) -> Self {
-        if vram_gb >= 20.0 {
-            Self::Speed
-        } else if vram_gb >= 12.0 {
-            Self::Hybrid
+        if vram_gb >= 40.0 {
+            Self::Monster
+        } else if vram_gb >= 22.0 {
+            Self::Pro
+        } else if vram_gb >= 11.0 {
+            Self::Balanced
+        } else if vram_gb >= 5.5 {
+            Self::Eco
         } else {
-            Self::Lazy
+            Self::Potato
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputeBackend {
+    #[default]
+    Auto,
+    Rocm,
+    Vulkan,
+    Cpu,
+}
+
+impl ComputeBackend {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Rocm, Self::Vulkan, Self::Cpu];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Rocm => "ROCm",
+            Self::Vulkan => "Vulkan",
+            Self::Cpu => "CPU",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AiModelChoice {
+    #[default]
+    Flux2Klein4B,
+    Flux2Klein9B,
+    QwenImage21Turbo,
+}
+
+impl AiModelChoice {
+    pub const ALL: [Self; 3] = [
+        Self::Flux2Klein4B,
+        Self::Flux2Klein9B,
+        Self::QwenImage21Turbo,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Flux2Klein4B => "FLUX.2 4B",
+            Self::Flux2Klein9B => "FLUX.2 9B",
+            Self::QwenImage21Turbo => "Qwen 2.1",
+        }
+    }
+
+    pub fn default_steps(self) -> u32 {
+        match self {
+            Self::Flux2Klein4B | Self::Flux2Klein9B => 4,
+            Self::QwenImage21Turbo => 8,
         }
     }
 }
@@ -185,11 +307,25 @@ impl HotkeyMap {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AiToolchain {
     pub sd_cli_path: Option<PathBuf>,
+    #[serde(default)]
+    pub sd_server_path: Option<PathBuf>,
+    #[serde(default)]
+    pub sd_rocm_dir: Option<PathBuf>,
     pub flux_fill_gguf: Option<PathBuf>,
     pub flux_vae_path: Option<PathBuf>,
+    #[serde(default)]
+    pub flux_clip_l_path: Option<PathBuf>,
+    #[serde(default)]
+    pub flux_t5xxl_path: Option<PathBuf>,
     pub removal_lora_path: Option<PathBuf>,
     #[serde(default)]
     pub flux2_klein_gguf: Option<PathBuf>,
+    #[serde(default)]
+    pub flux2_klein_q4_gguf: Option<PathBuf>,
+    #[serde(default)]
+    pub flux2_klein_9b_gguf: Option<PathBuf>,
+    #[serde(default)]
+    pub qwen_image_21_gguf: Option<PathBuf>,
     #[serde(default)]
     pub flux2_llm_gguf: Option<PathBuf>,
     #[serde(default)]
@@ -218,6 +354,18 @@ impl AiToolchain {
                 let p = root.join("native/sd/sd-cli");
                 if p.exists() {
                     tool.sd_cli_path = Some(p);
+                }
+            }
+            if tool.sd_server_path.is_none() {
+                let p = root.join("native/sd/sd-server");
+                if p.exists() {
+                    tool.sd_server_path = Some(p);
+                }
+            }
+            if tool.sd_rocm_dir.is_none() {
+                let d = root.join("native/sd-rocm");
+                if d.join("sd-server").exists() && d.join("libggml-hip.so").exists() {
+                    tool.sd_rocm_dir = Some(d);
                 }
             }
             if tool.flux_vae_path.is_none() {
@@ -251,6 +399,14 @@ impl AiToolchain {
                 tool.flux_fill_gguf = find_file_with_suffix(&hf, "flux1-fill-dev-Q4_K_S.gguf")
                     .or_else(|| find_file_with_suffix(&hf, "FLUX.1-Fill-dev-Q4_K_S.gguf"));
             }
+            if tool.flux_clip_l_path.is_none() {
+                tool.flux_clip_l_path = find_file_with_suffix(&hf, "clip_l.safetensors");
+            }
+            if tool.flux_t5xxl_path.is_none() {
+                tool.flux_t5xxl_path =
+                    find_file_with_suffix(&hf, "t5-v1_1-xxl-encoder-Q4_K_M.gguf")
+                        .or_else(|| find_file_with_suffix(&hf, "t5xxl_fp8_e4m3fn.safetensors"));
+            }
             if tool.qwen_vl_gguf.is_none() {
                 tool.qwen_vl_gguf = find_file_with_suffix(&hf, "Qwen3-VL-4B-Instruct-Q4_K_M.gguf");
             }
@@ -258,6 +414,21 @@ impl AiToolchain {
                 tool.flux2_klein_gguf = find_file_with_suffix(&hf, "flux-2-klein-4b-Q8_0.gguf")
                     .or_else(|| find_file_with_suffix(&hf, "flux-2-klein-4b-Q4_0.gguf"))
                     .or_else(|| find_file_with_suffix(&hf, "flux-2-klein-4b-Q4_K_M.gguf"));
+            }
+            if tool.flux2_klein_q4_gguf.is_none() {
+                tool.flux2_klein_q4_gguf = find_file_with_suffix(&hf, "flux-2-klein-4b-Q4_0.gguf")
+                    .or_else(|| find_file_with_suffix(&hf, "flux-2-klein-4b-Q4_K_M.gguf"));
+            }
+            if tool.flux2_klein_9b_gguf.is_none() {
+                tool.flux2_klein_9b_gguf = find_file_with_suffix(&hf, "flux-2-klein-9b-Q4_0.gguf")
+                    .or_else(|| find_file_with_suffix(&hf, "flux-2-klein-9b-Q4_K_M.gguf"))
+                    .or_else(|| find_file_with_suffix(&hf, "flux-2-klein-9b-Q8_0.gguf"));
+            }
+            if tool.qwen_image_21_gguf.is_none() {
+                tool.qwen_image_21_gguf =
+                    find_file_with_suffix(&hf, "qwen-image-2.1-turbo-Q4_K_M.gguf")
+                        .or_else(|| find_file_with_suffix(&hf, "qwen-image-2.1-turbo-Q5_K_M.gguf"))
+                        .or_else(|| find_file_with_suffix(&hf, "qwen-image-2.1-turbo-Q8_0.gguf"));
             }
             if tool.flux2_llm_gguf.is_none() {
                 tool.flux2_llm_gguf = find_file_with_suffix(&hf, "Qwen3-4B-Q4_K_M.gguf")
@@ -271,15 +442,108 @@ impl AiToolchain {
         tool
     }
 
+    pub fn has_rocm(&self) -> bool {
+        self.sd_rocm_dir.is_some() && Path::new("/dev/kfd").exists()
+    }
+
+    pub fn resolve_backend(&self, requested: ComputeBackend) -> ComputeBackend {
+        match requested {
+            ComputeBackend::Auto => {
+                if self.has_rocm() {
+                    ComputeBackend::Rocm
+                } else if self.sd_cli_path.is_some() || self.sd_server_path.is_some() {
+                    ComputeBackend::Vulkan
+                } else {
+                    ComputeBackend::Cpu
+                }
+            }
+            ComputeBackend::Rocm => {
+                if self.has_rocm() {
+                    ComputeBackend::Rocm
+                } else {
+                    ComputeBackend::Vulkan
+                }
+            }
+            other => other,
+        }
+    }
+
+    pub fn sd_cli_for(&self, backend: ComputeBackend) -> Option<PathBuf> {
+        match self.resolve_backend(backend) {
+            ComputeBackend::Rocm => self
+                .sd_rocm_dir
+                .as_ref()
+                .map(|d| d.join("sd-cli"))
+                .filter(|p| p.exists())
+                .or_else(|| self.sd_cli_path.clone()),
+            _ => self.sd_cli_path.clone(),
+        }
+    }
+
+    pub fn sd_server_for(&self, backend: ComputeBackend) -> Option<PathBuf> {
+        match self.resolve_backend(backend) {
+            ComputeBackend::Rocm => self
+                .sd_rocm_dir
+                .as_ref()
+                .map(|d| d.join("sd-server"))
+                .filter(|p| p.exists())
+                .or_else(|| self.sd_server_path.clone()),
+            _ => self.sd_server_path.clone(),
+        }
+    }
+
+    pub fn has_model(&self, model: AiModelChoice) -> bool {
+        match model {
+            AiModelChoice::Flux2Klein4B => {
+                self.flux2_klein_gguf.is_some() || self.flux2_klein_q4_gguf.is_some()
+            }
+            AiModelChoice::Flux2Klein9B => self.flux2_klein_9b_gguf.is_some(),
+            AiModelChoice::QwenImage21Turbo => self.qwen_image_21_gguf.is_some(),
+        }
+    }
+
+    pub fn diffusion_model_for(
+        &self,
+        model: AiModelChoice,
+        tier: VramProfile,
+        backend: ComputeBackend,
+    ) -> Option<&PathBuf> {
+        match model {
+            AiModelChoice::Flux2Klein9B => self
+                .flux2_klein_9b_gguf
+                .as_ref()
+                .or(self.flux2_klein_gguf.as_ref()),
+            AiModelChoice::QwenImage21Turbo => self
+                .qwen_image_21_gguf
+                .as_ref()
+                .or(self.flux2_klein_gguf.as_ref()),
+            AiModelChoice::Flux2Klein4B => {
+                let use_q4 =
+                    tier.prefers_q4() || self.resolve_backend(backend) == ComputeBackend::Vulkan;
+                if use_q4 {
+                    self.flux2_klein_q4_gguf
+                        .as_ref()
+                        .or(self.flux2_klein_gguf.as_ref())
+                } else {
+                    self.flux2_klein_gguf
+                        .as_ref()
+                        .or(self.flux2_klein_q4_gguf.as_ref())
+                }
+            }
+        }
+    }
+
     pub fn has_flux_erase(&self) -> bool {
-        self.sd_cli_path.is_some()
+        (self.sd_cli_path.is_some() || self.sd_rocm_dir.is_some())
             && self.flux_fill_gguf.is_some()
             && self.flux_vae_path.is_some()
+            && self.flux_clip_l_path.is_some()
+            && self.flux_t5xxl_path.is_some()
     }
 
     pub fn has_flux2_edit(&self) -> bool {
-        self.sd_cli_path.is_some()
-            && self.flux2_klein_gguf.is_some()
+        (self.sd_cli_path.is_some() || self.sd_rocm_dir.is_some())
+            && (self.flux2_klein_gguf.is_some() || self.flux2_klein_q4_gguf.is_some())
             && self.flux2_llm_gguf.is_some()
             && self.flux2_vae_path.is_some()
     }
@@ -311,7 +575,8 @@ fn find_file_with_suffix(root: &Path, filename: &str) -> Option<PathBuf> {
             let depth_name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if depth_name.contains("flux")
                 || depth_name.contains("FLUX")
-                || depth_name.contains("Qwen3")
+                || depth_name.contains("Qwen")
+                || depth_name.contains("t5")
                 || depth_name == "snapshots"
             {
                 if let Some(found) = find_file_with_suffix(&p, filename) {
@@ -371,9 +636,19 @@ impl GpuInfo {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub vram_profile: VramProfile,
+    #[serde(default)]
+    pub compute_backend: ComputeBackend,
+    #[serde(default)]
+    pub ai_model: AiModelChoice,
+    #[serde(default = "default_true")]
+    pub warm_ai_server: bool,
     pub theme_mode: ThemeMode,
     pub window_controls: WindowControlsMode,
     pub hotkeys: HotkeyMap,
@@ -390,6 +665,9 @@ impl Default for Config {
         let gpu = GpuInfo::detect();
         Self {
             vram_profile: VramProfile::recommended_for_vram(gpu.vram_gb),
+            compute_backend: ComputeBackend::Auto,
+            ai_model: AiModelChoice::Flux2Klein4B,
+            warm_ai_server: true,
             theme_mode: ThemeMode::MonoChalk,
             window_controls: WindowControlsMode::Auto,
             hotkeys: HotkeyMap::default(),
@@ -427,8 +705,16 @@ impl Config {
         if path.exists() {
             let text = fs::read_to_string(path)?;
             if let Ok(mut cfg) = toml::from_str::<Self>(&text) {
-                if cfg.ai.sd_cli_path.is_none() || cfg.ai.flux2_klein_gguf.is_none() {
-                    cfg.ai = AiToolchain::discover();
+                let discovered = AiToolchain::discover();
+                if cfg.ai.sd_cli_path.is_none()
+                    || cfg.ai.sd_server_path.is_none()
+                    || cfg.ai.sd_rocm_dir.is_none()
+                    || cfg.ai.flux2_klein_gguf.is_none()
+                    || cfg.ai.flux2_klein_q4_gguf.is_none()
+                    || cfg.ai.flux_clip_l_path.is_none()
+                    || cfg.ai.flux_t5xxl_path.is_none()
+                {
+                    cfg.ai = discovered;
                 }
                 return Ok(cfg);
             }

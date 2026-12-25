@@ -1,6 +1,6 @@
 use atelje_core::{
-    AiEditKind, DocScanMode, HotkeyPreset, PhotoDecision, SourceKind, ThemeMode, VramProfile,
-    WindowControlsMode,
+    AiEditKind, AiModelChoice, ComputeBackend, DocScanMode, HotkeyPreset, PhotoDecision,
+    SourceKind, ThemeMode, VramProfile, WindowControlsMode,
 };
 use gpui::prelude::*;
 use gpui::{
@@ -4878,14 +4878,14 @@ impl AteljeApp {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_mouse_move(|_, _, cx| cx.stop_propagation())
                     .on_scroll(|_, _, cx| cx.stop_propagation())
-                    .w(px(620.))
+                    .w(px(660.))
                     .p(px(28.))
                     .rounded(px(28.))
                     .bg(t.surface_low())
                     .shadow(theme::dialog_shadow())
                     .flex()
                     .flex_col()
-                    .gap(px(22.))
+                    .gap(px(20.))
                     // Header
                     .child(
                         div()
@@ -4917,7 +4917,7 @@ impl AteljeApp {
                                     .child(icon("icons/x.svg", px(18.), t.on_surface_variant())),
                             ),
                     )
-                    // 1. GPU Memory (M3E Connected Button Group)
+                    // 1. Hardware Performance Tier (Potato → Monster, M3E Connected Button Group)
                     .child(
                         div()
                             .flex()
@@ -4943,7 +4943,7 @@ impl AteljeApp {
                                                     .text_size(px(16.))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(t.on_surface())
-                                                    .child("GPU Memory"),
+                                                    .child("Performance Tier"),
                                             ),
                                     )
                                     .child(
@@ -4959,58 +4959,248 @@ impl AteljeApp {
                             )
                             .child(
                                 div().flex().gap(px(3.)).children(
-                                    [VramProfile::Lazy, VramProfile::Hybrid, VramProfile::Speed]
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(|(i, p)| {
-                                            let on = self.config.vram_profile == p;
-                                            let mut b = div()
-                                                .id(SharedString::from(format!("vram-{p:?}")))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.set_vram_profile(p, cx);
-                                                }))
-                                                .cursor_pointer()
-                                                .flex_1()
-                                                .h(px(44.))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .gap(px(7.))
-                                                .text_size(px(15.))
-                                                .font_weight(FontWeight::SEMIBOLD);
-                                            b = if on {
-                                                b.rounded_full()
-                                                    .bg(t.primary())
-                                                    .text_color(t.on_primary())
+                                    VramProfile::ALL.into_iter().enumerate().map(|(i, p)| {
+                                        let on = self.config.vram_profile == p;
+                                        let mut b = div()
+                                            .id(SharedString::from(format!("vram-{p:?}")))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_vram_profile(p, cx);
+                                            }))
+                                            .cursor_pointer()
+                                            .flex_1()
+                                            .h(px(50.))
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(1.));
+                                        b = if on {
+                                            b.rounded_full()
+                                                .bg(t.primary())
+                                                .text_color(t.on_primary())
+                                        } else {
+                                            let e = b
+                                                .bg(t.surface_high())
+                                                .hover(|s| s.bg(t.surface_highest()))
+                                                .text_color(t.on_surface_variant());
+                                            if i == 0 {
+                                                e.rounded_l(px(25.)).rounded_r(px(8.))
+                                            } else if i == VramProfile::ALL.len() - 1 {
+                                                e.rounded_l(px(8.)).rounded_r(px(25.))
                                             } else {
-                                                let e = b
-                                                    .bg(t.surface_high())
-                                                    .hover(|s| s.bg(t.surface_highest()))
-                                                    .text_color(t.on_surface_variant());
-                                                if i == 0 {
-                                                    e.rounded_l(px(22.)).rounded_r(px(8.))
-                                                } else if i == 2 {
-                                                    e.rounded_l(px(8.)).rounded_r(px(22.))
+                                                e.rounded(px(8.))
+                                            }
+                                        };
+                                        b.child(
+                                            div()
+                                                .text_size(px(14.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(p.label()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(if on {
+                                                    t.on_primary()
                                                 } else {
-                                                    e.rounded(px(8.))
-                                                }
-                                            };
-                                            b.when(on, |el| {
-                                                el.child(icon(
-                                                    "icons/check.svg",
-                                                    px(16.),
-                                                    t.on_primary(),
-                                                ))
-                                            })
-                                            .child(p.label())
-                                        }),
+                                                    t.on_surface_variant()
+                                                })
+                                                .child(p.vram_badge()),
+                                        )
+                                    }),
                                 ),
                             )
                             .child(
                                 div()
-                                    .text_size(px(14.))
+                                    .text_size(px(13.))
                                     .text_color(t.on_surface_variant())
                                     .child(self.config.vram_profile.description()),
+                            ),
+                    )
+                    // 1b. Backend, Model & Warm Engine
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(16.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.on_surface_variant())
+                                            .child("Compute Backend"),
+                                    )
+                                    .child(
+                                        div().flex().gap(px(3.)).children(
+                                            ComputeBackend::ALL.into_iter().enumerate().map(
+                                                |(i, be)| {
+                                                    let on = self.config.compute_backend == be;
+                                                    let mut b = div()
+                                                        .id(SharedString::from(format!("be-{be:?}")))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.set_compute_backend(be, cx);
+                                                            },
+                                                        ))
+                                                        .cursor_pointer()
+                                                        .flex_1()
+                                                        .h(px(38.))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(px(13.))
+                                                        .font_weight(FontWeight::SEMIBOLD);
+                                                    b = if on {
+                                                        b.rounded_full()
+                                                            .bg(t.primary())
+                                                            .text_color(t.on_primary())
+                                                    } else {
+                                                        let e = b
+                                                            .bg(t.surface_high())
+                                                            .hover(|s| s.bg(t.surface_highest()))
+                                                            .text_color(t.on_surface_variant());
+                                                        if i == 0 {
+                                                            e.rounded_l(px(19.)).rounded_r(px(6.))
+                                                        } else if i == ComputeBackend::ALL.len() - 1
+                                                        {
+                                                            e.rounded_l(px(6.)).rounded_r(px(19.))
+                                                        } else {
+                                                            e.rounded(px(6.))
+                                                        }
+                                                    };
+                                                    b.child(be.label())
+                                                },
+                                            ),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.on_surface_variant())
+                                            .child("AI Model"),
+                                    )
+                                    .child(
+                                        div().flex().gap(px(3.)).children(
+                                            AiModelChoice::ALL.into_iter().enumerate().map(
+                                                |(i, m)| {
+                                                    let on = self.config.ai_model == m;
+                                                    let installed = self.config.ai.has_model(m);
+                                                    let mut b = div()
+                                                        .id(SharedString::from(format!("mod-{m:?}")))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.set_ai_model(m, cx);
+                                                            },
+                                                        ))
+                                                        .cursor_pointer()
+                                                        .flex_1()
+                                                        .h(px(38.))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(px(13.))
+                                                        .font_weight(FontWeight::SEMIBOLD);
+                                                    b = if on {
+                                                        b.rounded_full()
+                                                            .bg(t.primary())
+                                                            .text_color(t.on_primary())
+                                                    } else {
+                                                        let e = b
+                                                            .bg(t.surface_high())
+                                                            .hover(|s| s.bg(t.surface_highest()))
+                                                            .text_color(if installed {
+                                                                t.on_surface_variant()
+                                                            } else {
+                                                                theme::hex_alpha(t.scheme.on_surface_variant, 0x66)
+                                                            });
+                                                        if i == 0 {
+                                                            e.rounded_l(px(19.)).rounded_r(px(6.))
+                                                        } else if i == AiModelChoice::ALL.len() - 1
+                                                        {
+                                                            e.rounded_l(px(6.)).rounded_r(px(19.))
+                                                        } else {
+                                                            e.rounded(px(6.))
+                                                        }
+                                                    };
+                                                    b.child(m.label())
+                                                },
+                                            ),
+                                        ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("warm-ai-toggle")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_warm_ai_server(cx);
+                            }))
+                            .cursor_pointer()
+                            .px(px(14.))
+                            .py(px(10.))
+                            .rounded(px(16.))
+                            .bg(t.surface_container())
+                            .hover(|s| s.bg(t.surface_high()))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.on_surface())
+                                            .child("Keep AI engine warm"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(t.on_surface_variant())
+                                            .child("Caches prompt embeddings and model weights between edits"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(46.))
+                                    .h(px(26.))
+                                    .rounded_full()
+                                    .bg(if self.config.warm_ai_server {
+                                        t.primary()
+                                    } else {
+                                        t.surface_highest()
+                                    })
+                                    .px(px(3.))
+                                    .flex()
+                                    .items_center()
+                                    .when(self.config.warm_ai_server, |el| el.justify_end())
+                                    .child(
+                                        div()
+                                            .w(px(20.))
+                                            .h(px(20.))
+                                            .rounded_full()
+                                            .bg(if self.config.warm_ai_server {
+                                                t.on_primary()
+                                            } else {
+                                                t.on_surface_variant()
+                                            }),
+                                    ),
                             ),
                     )
                     .child(div().w_full().h(px(1.)).bg(t.surface_high()))
@@ -5272,14 +5462,25 @@ impl AteljeApp {
                             .pt(px(2.))
                             .text_size(px(14.))
                             .text_color(t.on_surface_variant())
-                            .child(match (
-                                self.config.ai.has_flux2_edit(),
-                                self.config.ai.has_flux_erase(),
-                            ) {
-                                (true, true) => "FLUX.2 + FLUX.1 Vulkan ready",
-                                (true, false) => "FLUX.2 Vulkan ready",
-                                (false, true) => "FLUX.1-Fill Vulkan ready",
-                                (false, false) => "Local CPU fallback active",
+                            .child({
+                                let be = self.config.ai.resolve_backend(self.config.compute_backend);
+                                match (
+                                    self.config.ai.has_flux2_edit(),
+                                    self.config.ai.has_flux_erase(),
+                                ) {
+                                    (true, true) => format!(
+                                        "{} ready, {} + FLUX.1-Fill",
+                                        be.label(),
+                                        self.config.ai_model.label()
+                                    ),
+                                    (true, false) => format!(
+                                        "{} ready, {}",
+                                        be.label(),
+                                        self.config.ai_model.label()
+                                    ),
+                                    (false, true) => format!("{} ready, FLUX.1-Fill", be.label()),
+                                    (false, false) => "Local CPU fallback active".to_string(),
+                                }
                             })
                             .child(format!("Atelje {}", env!("CARGO_PKG_VERSION"))),
                     ),

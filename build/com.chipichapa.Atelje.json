@@ -11,7 +11,7 @@
     "--socket=fallback-x11",
     "--share=ipc",
     "--share=network",
-    "--device=dri",
+    "--device=all",
     "--filesystem=host",
     "--filesystem=~/.var/app/app.zen_browser.zen/.zen:ro",
     "--filesystem=~/.var/app/org.mozilla.firefox/.mozilla/firefox:ro"

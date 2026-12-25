@@ -1,17 +1,18 @@
 use std::collections::VecDeque;
-use std::io::Read;
+use std::io::{Cursor, Read};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use image::{Rgba, RgbaImage};
+use image::{ImageFormat, Rgba, RgbaImage};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{AiToolchain, VramProfile};
+use crate::config::{AiModelChoice, AiToolchain, ComputeBackend, VramProfile};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -1174,14 +1175,411 @@ fn blend_ai_layer(src: &RgbaImage, ai: &RgbaImage, strength: f32) -> RgbaImage {
     RgbaImage::from_raw(src.width(), src.height(), out).unwrap_or_else(|| src.clone())
 }
 
-fn configure_sd_cli_env(cmd: &mut Command, sd_cli: &Path) {
-    if let Some(dir) = sd_cli.parent() {
-        let dir_s = dir.to_string_lossy();
-        let next = match std::env::var("LD_LIBRARY_PATH") {
-            Ok(prev) if !prev.is_empty() => format!("{dir_s}:{prev}"),
-            _ => dir_s.into_owned(),
+fn configure_sd_env(cmd: &mut Command, exe: &Path, backend: ComputeBackend) {
+    if let Some(dir) = exe.parent() {
+        let mut ld_parts = vec![dir.to_string_lossy().into_owned()];
+        if backend == ComputeBackend::Rocm {
+            let rocm_lib = dir.join("rocm_lib");
+            if rocm_lib.is_dir() {
+                ld_parts.push(rocm_lib.to_string_lossy().into_owned());
+                let tensile = rocm_lib.join("rocblas/library");
+                if tensile.is_dir() {
+                    cmd.env("ROCBLAS_TENSILE_LIBPATH", tensile);
+                }
+                let hipblaslt = rocm_lib.join("hipblaslt/tensilelite");
+                if hipblaslt.is_dir() {
+                    cmd.env("HIPBLASLT_TENSILE_LIBPATH", hipblaslt);
+                }
+            }
+            cmd.env("HIP_VISIBLE_DEVICES", "0");
+        } else if backend == ComputeBackend::Vulkan {
+            cmd.env("GGML_VK_ALLOW_GRAPHICS_QUEUE", "1");
+        }
+        if let Ok(prev) = std::env::var("LD_LIBRARY_PATH")
+            && !prev.is_empty()
+        {
+            ld_parts.push(prev);
+        }
+        cmd.env("LD_LIBRARY_PATH", ld_parts.join(":"));
+    }
+}
+
+pub fn compute_mask_crop_rect(
+    img_w: u32,
+    img_h: u32,
+    mask: &MaskData,
+) -> Option<(u32, u32, u32, u32)> {
+    if img_w < 576 || img_h < 576 {
+        return None;
+    }
+    let mw = mask.width as usize;
+    let mh = mask.height as usize;
+    if mw == 0 || mh == 0 {
+        return None;
+    }
+    let mut min_x = mw;
+    let mut max_x = 0usize;
+    let mut min_y = mh;
+    let mut max_y = 0usize;
+    let mut count = 0usize;
+    for y in 0..mh {
+        for x in 0..mw {
+            let raw = mask.alpha[y * mw + x];
+            let a = if mask.inverted { 255 - raw } else { raw };
+            if a > 16 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+                count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let u0 = min_x as f32 / mw as f32;
+    let u1 = (max_x + 1) as f32 / mw as f32;
+    let v0 = min_y as f32 / mh as f32;
+    let v1 = (max_y + 1) as f32 / mh as f32;
+    let bw = (u1 - u0) * img_w as f32;
+    let bh = (v1 - v0) * img_h as f32;
+    if (bw * bh) / (img_w as f32 * img_h as f32) > 0.36 {
+        return None;
+    }
+    let cx = ((u0 + u1) * 0.5) * img_w as f32;
+    let cy = ((v0 + v1) * 0.5) * img_h as f32;
+    let crop_w = (bw * 2.6).max(512.0).min(img_w as f32).round() as u32;
+    let crop_h = (bh * 2.6).max(512.0).min(img_h as f32).round() as u32;
+    if (crop_w as u64 * crop_h as u64) * 100 > (img_w as u64 * img_h as u64) * 72 {
+        return None;
+    }
+    let x0 = (cx - crop_w as f32 * 0.5)
+        .clamp(0.0, (img_w - crop_w) as f32)
+        .round() as u32;
+    let y0 = (cy - crop_h as f32 * 0.5)
+        .clamp(0.0, (img_h - crop_h) as f32)
+        .round() as u32;
+    Some((x0, y0, crop_w, crop_h))
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn base64_decode(input: &str) -> Result<Vec<u8>> {
+    let clean = input.split_once(',').map_or(input, |(_, rhs)| rhs);
+    let mut out = Vec::with_capacity((clean.len() * 3) / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for byte in clean.bytes() {
+        let val = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\n' | b'\r' | b' ' | b'\t' => continue,
+            _ => anyhow::bail!("invalid base64 byte"),
         };
-        cmd.env("LD_LIBRARY_PATH", next);
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SdServerKey {
+    server_bin: PathBuf,
+    backend: ComputeBackend,
+    diffusion_model: PathBuf,
+    llm: PathBuf,
+    vae: PathBuf,
+    vram_profile: VramProfile,
+}
+
+struct SdServerHandle {
+    key: SdServerKey,
+    port: u16,
+    child: Child,
+}
+
+impl SdServerHandle {
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+static WARM_SD_SERVER: OnceLock<Mutex<Option<SdServerHandle>>> = OnceLock::new();
+
+fn warm_server_slot() -> &'static Mutex<Option<SdServerHandle>> {
+    WARM_SD_SERVER.get_or_init(|| Mutex::new(None))
+}
+
+pub fn shutdown_ai_server() {
+    if let Ok(mut guard) = warm_server_slot().lock()
+        && let Some(mut handle) = guard.take()
+    {
+        handle.stop();
+    }
+}
+
+fn ensure_warm_sd_server(
+    key: SdServerKey,
+    cancel: &AiCancelToken,
+    on_progress: &(dyn Fn(AiProgress) + Send + Sync),
+) -> Result<Option<u16>> {
+    let mut guard = warm_server_slot()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("sd-server lock poisoned"))?;
+    if let Some(handle) = guard.as_mut() {
+        if handle.key == key && handle.is_alive() {
+            return Ok(Some(handle.port));
+        }
+        handle.stop();
+        *guard = None;
+    }
+
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let port = listener.local_addr()?.port();
+    drop(listener);
+
+    on_progress(AiProgress {
+        stage: match key.backend {
+            ComputeBackend::Rocm => "Warming ROCm HIP engine…".into(),
+            ComputeBackend::Vulkan => "Warming Vulkan engine…".into(),
+            _ => "Warming AI engine…".into(),
+        },
+        fraction: 0.08,
+    });
+
+    let mut cmd = Command::new(&key.server_bin);
+    configure_sd_env(&mut cmd, &key.server_bin, key.backend);
+    cmd.args([
+        "--listen-ip",
+        "127.0.0.1",
+        "--listen-port",
+        &port.to_string(),
+        "--diffusion-model",
+        &key.diffusion_model.to_string_lossy(),
+        "--vae",
+        &key.vae.to_string_lossy(),
+        "--llm",
+        &key.llm.to_string_lossy(),
+        "--attn-type",
+        "flash",
+        "--conditioning-cache-size",
+        "32",
+        "--weight-residency-ttl",
+        &key.vram_profile.weight_residency_ttl().to_string(),
+    ]);
+    if key.vram_profile.eager_load() {
+        cmd.arg("--eager-load");
+    }
+    if key.vram_profile.offload_to_cpu() {
+        cmd.arg("--offload-to-cpu");
+    }
+    cmd.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = cmd.spawn()?;
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()?;
+    let url = format!("http://127.0.0.1:{port}/v1/models");
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while Instant::now() < deadline {
+        if cancel.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            anyhow::bail!("warm sd-server exited during startup");
+        }
+        if let Ok(resp) = client.get(&url).send()
+            && resp.status().is_success()
+        {
+            *guard = Some(SdServerHandle { key, port, child });
+            return Ok(Some(port));
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    anyhow::bail!("warm sd-server startup timed out");
+}
+
+struct WarmGenParams<'a> {
+    key: SdServerKey,
+    ref_img: &'a RgbaImage,
+    prompt: &'a str,
+    w: u32,
+    h: u32,
+    steps: u32,
+    cancel: &'a AiCancelToken,
+    on_progress: &'a (dyn Fn(AiProgress) + Send + Sync),
+}
+
+fn run_flux2_via_warm_server(params: WarmGenParams<'_>) -> Result<Option<RgbaImage>> {
+    let WarmGenParams {
+        key,
+        ref_img,
+        prompt,
+        w,
+        h,
+        steps,
+        cancel,
+        on_progress,
+    } = params;
+    let Some(port) = ensure_warm_sd_server(key, cancel, on_progress)? else {
+        return Ok(None);
+    };
+    let mut png_bytes = Vec::new();
+    image::DynamicImage::ImageRgba8(ref_img.clone())
+        .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)?;
+    let img_b64 = base64_encode(&png_bytes);
+
+    let payload = serde_json::json!({
+        "prompt": prompt,
+        "width": w,
+        "height": h,
+        "seed": 42,
+        "ref_images": [img_b64],
+        "sample_params": {
+            "sample_method": "euler",
+            "sample_steps": steps,
+            "guidance": { "txt_cfg": 1.0 }
+        },
+        "output_format": "png"
+    });
+
+    on_progress(AiProgress {
+        stage: format!("Denoising 0/{steps}…"),
+        fraction: 0.18,
+    });
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()?;
+    let submit_url = format!("http://127.0.0.1:{port}/sdcpp/v1/img_gen");
+    let sub_bytes = client
+        .post(&submit_url)
+        .header("Content-Type", "application/json")
+        .body(serde_json::to_vec(&payload)?)
+        .send()?
+        .error_for_status()?
+        .bytes()?;
+    let sub: serde_json::Value = serde_json::from_slice(&sub_bytes)?;
+    let job_id = sub
+        .get("id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("sd-server returned no job id"))?
+        .to_string();
+
+    let poll_url = format!("http://127.0.0.1:{port}/sdcpp/v1/jobs/{job_id}");
+    let cancel_url = format!("http://127.0.0.1:{port}/sdcpp/v1/jobs/{job_id}/cancel");
+    let mut cancel_sent = false;
+    let started = Instant::now();
+
+    loop {
+        if cancel.is_cancelled() && !cancel_sent {
+            cancel_sent = true;
+            let _ = client.post(&cancel_url).send();
+        }
+        let st_bytes = client
+            .get(&poll_url)
+            .send()?
+            .error_for_status()?
+            .bytes()?;
+        let st: serde_json::Value = serde_json::from_slice(&st_bytes)?;
+        let status = st.get("status").and_then(|v| v.as_str()).unwrap_or("");
+        if let Some(prog) = st.get("progress") {
+            let step = prog.get("step").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let total = prog
+                .get("steps")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(steps as u64)
+                .max(1) as u32;
+            let frac = 0.18 + (step.min(total) as f32 / total as f32) * 0.72;
+            let stage = if step >= total {
+                "Decoding image…".to_string()
+            } else {
+                format!("Denoising {step}/{total}…")
+            };
+            on_progress(AiProgress {
+                stage,
+                fraction: frac,
+            });
+        } else {
+            let elapsed_frac = (started.elapsed().as_secs_f32() / 12.0).min(0.85);
+            on_progress(AiProgress {
+                stage: "Denoising…".into(),
+                fraction: 0.18 + elapsed_frac * 0.70,
+            });
+        }
+
+        match status {
+            "completed" => {
+                if cancel.is_cancelled() {
+                    return Ok(None);
+                }
+                let result = st
+                    .get("result")
+                    .ok_or_else(|| anyhow::anyhow!("sd-server completed without result"))?;
+                let first = result
+                    .get("data")
+                    .or_else(|| result.get("images"))
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .ok_or_else(|| anyhow::anyhow!("sd-server result contained no images"))?;
+                let b64 = first
+                    .get("b64_json")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| first.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("sd-server image missing base64 payload"))?;
+                let decoded = base64_decode(b64)?;
+                let img = image::load_from_memory(&decoded)?.to_rgba8();
+                return Ok(Some(img));
+            }
+            "cancelled" => return Ok(None),
+            "failed" => {
+                let err = st
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown sd-server error");
+                anyhow::bail!("sd-server job failed: {err}");
+            }
+            _ => std::thread::sleep(Duration::from_millis(80)),
+        }
     }
 }
 
@@ -1858,13 +2256,14 @@ pub struct AiEditRequest<'a> {
     pub mask: Option<&'a MaskData>,
     pub toolchain: &'a AiToolchain,
     pub vram_profile: VramProfile,
+    pub backend: ComputeBackend,
+    pub ai_model: AiModelChoice,
+    pub warm_ai_server: bool,
     pub out_dir: &'a Path,
     pub cancel: &'a AiCancelToken,
     pub on_progress: &'a (dyn Fn(AiProgress) + Send + Sync),
 }
 
-/// Runs native Vulkan FLUX.2-klein-4B (`sd-cli`) for De-glare, De-shadow, AI Light, or Custom Prompt
-/// with persistent content-addressed disk caching, live step progress, and clean cancellation.
 pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<AiRunOutcome> {
     let AiEditRequest {
         src_path,
@@ -1874,6 +2273,9 @@ pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<AiRunOutcome> {
         mask,
         toolchain,
         vram_profile,
+        backend,
+        ai_model,
+        warm_ai_server,
         out_dir,
         cancel,
         on_progress,
@@ -1899,14 +2301,10 @@ pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<AiRunOutcome> {
         });
     }
 
-    let sd_cli = toolchain
-        .sd_cli_path
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("sd-cli not found"))?;
+    let resolved_backend = toolchain.resolve_backend(backend);
     let flux2 = toolchain
-        .flux2_klein_gguf
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("FLUX.2-klein-4B GGUF not found"))?;
+        .diffusion_model_for(ai_model, vram_profile, resolved_backend)
+        .ok_or_else(|| anyhow::anyhow!("FLUX.2 diffusion GGUF not found"))?;
     let llm = toolchain
         .flux2_llm_gguf
         .as_ref()
@@ -1923,95 +2321,153 @@ pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<AiRunOutcome> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let ref_png = out_dir.join(format!("_{tag}_ref_{nonce}.png"));
-    let raw_out = out_dir.join(format!("_{tag}_raw_{nonce}.png"));
     let tmp_final = out_dir.join(format!("_{tag}_tmp_{nonce}.png"));
 
     on_progress(AiProgress {
         stage: "Preparing image…".into(),
         fraction: 0.03,
     });
-    let max_side = match (vram_profile, kind) {
-        (VramProfile::Lazy, _) => 896.0f32,
-        (_, AiEditKind::AiRefine) => 1152.0f32,
-        _ => 1024.0f32,
+
+    let crop_rect = mask.and_then(|m| compute_mask_crop_rect(src_img.width(), src_img.height(), m));
+    let work_src: RgbaImage = match crop_rect {
+        Some((cx, cy, cw, ch)) => image::imageops::crop_imm(src_img, cx, cy, cw, ch).to_image(),
+        None => src_img.clone(),
     };
-    let scale = (max_side / src_img.width().max(src_img.height()).max(1) as f32).min(1.0);
-    let w = ((((src_img.width() as f32 * scale) as u32) / 16) * 16).max(256);
-    let h = ((((src_img.height() as f32 * scale) as u32) / 16) * 16).max(256);
-    let resized = image::imageops::resize(src_img, w, h, image::imageops::FilterType::Lanczos3);
-    resized.save(&ref_png)?;
 
-    let mut cmd = Command::new(sd_cli);
-    configure_sd_cli_env(&mut cmd, sd_cli);
-    cmd.args([
-        "--diffusion-model",
-        &flux2.to_string_lossy(),
-        "--vae",
-        &vae.to_string_lossy(),
-        "--llm",
-        &llm.to_string_lossy(),
-        "-r",
-        &ref_png.to_string_lossy(),
-        "-p",
-        prompt,
-        "--cfg-scale",
-        "1.0",
-        "--steps",
-        "4",
-        "-W",
-        &w.to_string(),
-        "-H",
-        &h.to_string(),
-        "-s",
-        "42",
-        "--attn-type",
-        "off,diffusion=flash",
-        "-o",
-        &raw_out.to_string_lossy(),
-    ]);
-    if vram_profile == VramProfile::Lazy {
-        cmd.arg("--offload-to-cpu");
+    let is_refine = kind == AiEditKind::AiRefine;
+    let max_side = if crop_rect.is_some() {
+        vram_profile.max_edit_side(is_refine).min(768.0)
+    } else {
+        vram_profile.max_edit_side(is_refine)
+    };
+    let scale = (max_side / work_src.width().max(work_src.height()).max(1) as f32).min(1.0);
+    let w = ((((work_src.width() as f32 * scale) as u32) / 16) * 16).max(256);
+    let h = ((((work_src.height() as f32 * scale) as u32) / 16) * 16).max(256);
+    let resized = image::imageops::resize(&work_src, w, h, image::imageops::FilterType::Lanczos3);
+    let steps = vram_profile.sample_steps(ai_model.default_steps());
+
+    let mut gen_opt: Option<RgbaImage> = None;
+    if warm_ai_server
+        && resolved_backend != ComputeBackend::Cpu
+        && let Some(server_bin) = toolchain.sd_server_for(resolved_backend)
+    {
+        let key = SdServerKey {
+            server_bin,
+            backend: resolved_backend,
+            diffusion_model: flux2.clone(),
+            llm: llm.clone(),
+            vae: vae.clone(),
+            vram_profile,
+        };
+        match run_flux2_via_warm_server(WarmGenParams {
+            key,
+            ref_img: &resized,
+            prompt,
+            w,
+            h,
+            steps,
+            cancel,
+            on_progress,
+        }) {
+            Ok(Some(img)) => gen_opt = Some(img),
+            Ok(None) => return Ok(AiRunOutcome::Cancelled),
+            Err(_) if cancel.is_cancelled() => return Ok(AiRunOutcome::Cancelled),
+            Err(_) => {
+                shutdown_ai_server();
+            }
+        }
     }
 
-    let finished = run_sd_cli_streaming(cmd, 4, cancel, on_progress);
-    let _ = std::fs::remove_file(&ref_png);
-    if !finished? {
+    let gen_rgba = if let Some(img) = gen_opt {
+        img
+    } else {
+        let sd_cli = toolchain
+            .sd_cli_for(resolved_backend)
+            .ok_or_else(|| anyhow::anyhow!("sd-cli not found"))?;
+        let ref_png = out_dir.join(format!("_{tag}_ref_{nonce}.png"));
+        let raw_out = out_dir.join(format!("_{tag}_raw_{nonce}.png"));
+        resized.save(&ref_png)?;
+
+        let mut cmd = Command::new(&sd_cli);
+        configure_sd_env(&mut cmd, &sd_cli, resolved_backend);
+        cmd.args([
+            "--diffusion-model",
+            &flux2.to_string_lossy(),
+            "--vae",
+            &vae.to_string_lossy(),
+            "--llm",
+            &llm.to_string_lossy(),
+            "-r",
+            &ref_png.to_string_lossy(),
+            "-p",
+            prompt,
+            "--cfg-scale",
+            "1.0",
+            "--steps",
+            &steps.to_string(),
+            "-W",
+            &w.to_string(),
+            "-H",
+            &h.to_string(),
+            "-s",
+            "42",
+            "--attn-type",
+            "flash",
+            "-o",
+            &raw_out.to_string_lossy(),
+        ]);
+        if vram_profile.offload_to_cpu() {
+            cmd.arg("--offload-to-cpu");
+        }
+
+        let finished = run_sd_cli_streaming(cmd, steps, cancel, on_progress);
+        let _ = std::fs::remove_file(&ref_png);
+        if !finished? {
+            let _ = std::fs::remove_file(&raw_out);
+            return Ok(AiRunOutcome::Cancelled);
+        }
+        if !raw_out.exists() {
+            anyhow::bail!("FLUX.2 edit produced no output image");
+        }
+        let img = image::open(&raw_out)?.to_rgba8();
         let _ = std::fs::remove_file(&raw_out);
+        img
+    };
+
+    if cancel.is_cancelled() {
         return Ok(AiRunOutcome::Cancelled);
-    }
-    if !raw_out.exists() {
-        anyhow::bail!("FLUX.2 Vulkan edit produced no output image");
     }
 
     on_progress(AiProgress {
         stage: "Refining full-res…".into(),
         fraction: 0.96,
     });
-    let gen_rgba = image::open(&raw_out)?.to_rgba8();
-    let _ = std::fs::remove_file(&raw_out);
 
-    if cancel.is_cancelled() {
-        return Ok(AiRunOutcome::Cancelled);
-    }
-
-    let full_processed = match kind {
-        AiEditKind::DeGlare => apply_oklab_color_anchor(src_img, &gen_rgba, false),
-        AiEditKind::DeShadow => apply_oklab_color_anchor(src_img, &gen_rgba, true),
-        AiEditKind::AiLight => apply_detail_preserving_light_transfer(src_img, &gen_rgba),
-        AiEditKind::AiDenoise => apply_oklab_global_color_match(src_img, &gen_rgba),
+    let crop_processed = match kind {
+        AiEditKind::DeGlare => apply_oklab_color_anchor(&work_src, &gen_rgba, false),
+        AiEditKind::DeShadow => apply_oklab_color_anchor(&work_src, &gen_rgba, true),
+        AiEditKind::AiLight => apply_detail_preserving_light_transfer(&work_src, &gen_rgba),
+        AiEditKind::AiDenoise => apply_oklab_global_color_match(&work_src, &gen_rgba),
         AiEditKind::AiRefine | AiEditKind::CustomPrompt => {
-            if gen_rgba.width() == src_img.width() && gen_rgba.height() == src_img.height() {
+            if gen_rgba.width() == work_src.width() && gen_rgba.height() == work_src.height() {
                 gen_rgba
             } else {
                 image::imageops::resize(
                     &gen_rgba,
-                    src_img.width(),
-                    src_img.height(),
+                    work_src.width(),
+                    work_src.height(),
                     image::imageops::FilterType::Lanczos3,
                 )
             }
         }
+    };
+
+    let full_processed = if let Some((cx, cy, _, _)) = crop_rect {
+        let mut canvas = src_img.clone();
+        image::imageops::replace(&mut canvas, &crop_processed, cx as i64, cy as i64);
+        canvas
+    } else {
+        crop_processed
     };
 
     let final_img = if let Some(m) = mask {
@@ -2031,17 +2487,30 @@ pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<AiRunOutcome> {
     })
 }
 
-/// Erases the masked object using native Vulkan FLUX.1-Fill + ObjectRemoval LoRA when installed,
-/// with deterministic disk caching, live progress, and instant cancellation.
-pub fn erase_masked_object(
-    src_path: &Path,
-    src_img: &RgbaImage,
-    mask: &MaskData,
-    toolchain: &AiToolchain,
-    out_dir: &Path,
-    cancel: &AiCancelToken,
-    on_progress: &(dyn Fn(AiProgress) + Send + Sync),
-) -> Result<AiRunOutcome> {
+pub struct EraseRequest<'a> {
+    pub src_path: &'a Path,
+    pub src_img: &'a RgbaImage,
+    pub mask: &'a MaskData,
+    pub toolchain: &'a AiToolchain,
+    pub backend: ComputeBackend,
+    pub vram_profile: VramProfile,
+    pub out_dir: &'a Path,
+    pub cancel: &'a AiCancelToken,
+    pub on_progress: &'a (dyn Fn(AiProgress) + Send + Sync),
+}
+
+pub fn erase_masked_object(req: EraseRequest<'_>) -> Result<AiRunOutcome> {
+    let EraseRequest {
+        src_path,
+        src_img,
+        mask,
+        toolchain,
+        backend,
+        vram_profile,
+        out_dir,
+        cancel,
+        on_progress,
+    } = req;
     let cache_path = ai_cache_path(out_dir, src_path, src_img, "erase", "", Some(mask));
     if cache_path.is_file() {
         return Ok(AiRunOutcome::Completed {
@@ -2054,7 +2523,18 @@ pub fn erase_masked_object(
     }
 
     if toolchain.has_flux_erase() {
-        match run_flux_fill_erase(src_img, mask, toolchain, &cache_path, cancel, on_progress) {
+        if !matches!(vram_profile, VramProfile::Pro | VramProfile::Monster) {
+            shutdown_ai_server();
+        }
+        match run_flux_fill_erase(
+            src_img,
+            mask,
+            toolchain,
+            backend,
+            &cache_path,
+            cancel,
+            on_progress,
+        ) {
             Ok(true) => {
                 return Ok(AiRunOutcome::Completed {
                     path: cache_path,
@@ -2086,13 +2566,31 @@ fn run_flux_fill_erase(
     src_img: &RgbaImage,
     mask: &MaskData,
     toolchain: &AiToolchain,
+    backend: ComputeBackend,
     out_path: &Path,
     cancel: &AiCancelToken,
     on_progress: &(dyn Fn(AiProgress) + Send + Sync),
 ) -> Result<bool> {
-    let sd_cli = toolchain.sd_cli_path.as_ref().ok_or_else(|| anyhow::anyhow!("missing sd-cli"))?;
-    let flux = toolchain.flux_fill_gguf.as_ref().ok_or_else(|| anyhow::anyhow!("missing flux gguf"))?;
-    let vae = toolchain.flux_vae_path.as_ref().ok_or_else(|| anyhow::anyhow!("missing ae"))?;
+    let resolved_backend = toolchain.resolve_backend(backend);
+    let sd_cli = toolchain
+        .sd_cli_for(resolved_backend)
+        .ok_or_else(|| anyhow::anyhow!("missing sd-cli"))?;
+    let flux = toolchain
+        .flux_fill_gguf
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing flux gguf"))?;
+    let vae = toolchain
+        .flux_vae_path
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing ae"))?;
+    let clip_l = toolchain
+        .flux_clip_l_path
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing clip_l"))?;
+    let t5xxl = toolchain
+        .flux_t5xxl_path
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing t5xxl"))?;
 
     let work_dir = out_path.parent().unwrap_or_else(|| Path::new("."));
     let nonce = std::time::SystemTime::now()
@@ -2108,44 +2606,73 @@ fn run_flux_fill_erase(
         stage: "Preparing mask…".into(),
         fraction: 0.04,
     });
-    // Save 768-aligned crop/resize for fast FLUX.1-Fill Vulkan pass
-    let w = ((src_img.width().min(1024) / 16) * 16).max(256);
-    let h = ((src_img.height().min(1024) / 16) * 16).max(256);
-    let resized = image::imageops::resize(src_img, w, h, image::imageops::FilterType::Lanczos3);
+    let crop_rect = compute_mask_crop_rect(src_img.width(), src_img.height(), mask);
+    let (work_src, cx, cy, cw, ch) = match crop_rect {
+        Some((x, y, cw, ch)) => (
+            image::imageops::crop_imm(src_img, x, y, cw, ch).to_image(),
+            x,
+            y,
+            cw,
+            ch,
+        ),
+        None => (src_img.clone(), 0, 0, src_img.width(), src_img.height()),
+    };
+    let max_side = if crop_rect.is_some() { 768.0f32 } else { 1024.0f32 };
+    let scale = (max_side / cw.max(ch).max(1) as f32).min(1.0);
+    let w = ((((cw as f32 * scale) as u32) / 16) * 16).max(256);
+    let h = ((((ch as f32 * scale) as u32) / 16) * 16).max(256);
+    let resized = image::imageops::resize(&work_src, w, h, image::imageops::FilterType::Lanczos3);
     resized.save(&init_png)?;
 
     let mut mask_img = image::GrayImage::new(w, h);
     for y in 0..h {
-        let v = (y as f32 + 0.5) / h as f32;
+        let img_y = cy as f32 + ((y as f32 + 0.5) / h as f32) * ch as f32;
+        let v = img_y / src_img.height().max(1) as f32;
         for x in 0..w {
-            let u = (x as f32 + 0.5) / w as f32;
-            let a = (mask.sample(u, v) * 255.0).round() as u8;
+            let img_x = cx as f32 + ((x as f32 + 0.5) / w as f32) * cw as f32;
+            let u = img_x / src_img.width().max(1) as f32;
+            let a = if mask.sample(u, v) > 0.45 { 255u8 } else { 0u8 };
             mask_img.put_pixel(x, y, image::Luma([a]));
         }
     }
     mask_img.save(&mask_png)?;
 
-    let mut cmd = Command::new(sd_cli);
-    configure_sd_cli_env(&mut cmd, sd_cli);
+    let mut cmd = Command::new(&sd_cli);
+    configure_sd_env(&mut cmd, &sd_cli, resolved_backend);
+    let prompt = if toolchain.removal_lora_path.is_some() {
+        "<lora:objectRemovalv1_r32:1.0> seamless clean background matching surrounding texture and lighting"
+    } else {
+        "seamless clean background matching surrounding texture and lighting"
+    };
     cmd.args([
         "--diffusion-model",
         &flux.to_string_lossy(),
         "--vae",
         &vae.to_string_lossy(),
+        "--clip_l",
+        &clip_l.to_string_lossy(),
+        "--t5xxl",
+        &t5xxl.to_string_lossy(),
         "--init-img",
         &init_png.to_string_lossy(),
         "--mask",
         &mask_png.to_string_lossy(),
         "-p",
-        "clean natural background, seamless continuation of surface and lighting",
+        prompt,
         "--cfg-scale",
         "1.0",
         "--guidance",
         "30.0",
+        "--strength",
+        "1.0",
         "--sampling-method",
         "euler",
         "--steps",
         "16",
+        "-s",
+        "42",
+        "--attn-type",
+        "off,diffusion=flash",
         "-W",
         &w.to_string(),
         "-H",
@@ -2173,15 +2700,11 @@ fn run_flux_fill_erase(
         stage: "Compositing…".into(),
         fraction: 0.96,
     });
-    // Feathered composite back onto original full-res image (0% color shift outside mask!)
     let filled = image::open(&raw_out)?.to_rgba8();
     let _ = std::fs::remove_file(&raw_out);
-    let filled_full = image::imageops::resize(
-        &filled,
-        src_img.width(),
-        src_img.height(),
-        image::imageops::FilterType::Lanczos3,
-    );
+    let filled_crop = image::imageops::resize(&filled, cw, ch, image::imageops::FilterType::Lanczos3);
+    let mut filled_full = src_img.clone();
+    image::imageops::replace(&mut filled_full, &filled_crop, cx as i64, cy as i64);
     let final_img = composite_through_mask(src_img, &filled_full, mask);
     final_img.save(&tmp_final)?;
     std::fs::rename(&tmp_final, out_path)?;
@@ -2543,5 +3066,43 @@ mod tests {
                 "denoise too weak at {w}x{h}: before={v_before:.1} after={v_after:.1}"
             );
         }
+    }
+
+    #[test]
+    fn mask_crop_rect_crops_localized_mask_and_skips_full_frame() {
+        let mut small = MaskData {
+            width: 100,
+            height: 100,
+            alpha: vec![0; 10_000],
+            inverted: false,
+        };
+        for y in 40..50 {
+            for x in 40..50 {
+                small.alpha[y * 100 + x] = 255;
+            }
+        }
+        let rect = compute_mask_crop_rect(1600, 1200, &small).expect("should crop localized mask");
+        assert!(rect.2 >= 512 && rect.3 >= 512);
+        assert!(rect.2 < 1600 && rect.3 < 1200);
+        assert!(rect.0 <= 640 && rect.0 + rect.2 >= 800);
+
+        let full = MaskData {
+            width: 100,
+            height: 100,
+            alpha: vec![255; 10_000],
+            inverted: false,
+        };
+        assert!(compute_mask_crop_rect(1600, 1200, &full).is_none());
+    }
+
+    #[test]
+    fn base64_roundtrip_matches_bytes() {
+        let sample: Vec<u8> = (0u8..=255).collect();
+        let enc = base64_encode(&sample);
+        assert_eq!(base64_decode(&enc).unwrap(), sample);
+        assert_eq!(
+            base64_decode(&format!("data:image/png;base64,{enc}")).unwrap(),
+            sample
+        );
     }
 }

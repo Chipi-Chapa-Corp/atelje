@@ -3132,6 +3132,9 @@ impl AteljeApp {
         let has_mask = photo.recipe.active_mask.is_some();
         let mask_on = self.mask_tool_active || has_mask;
         let ai_edit = photo.recipe.ai_edit.clone();
+        let autofix_on = ai_edit
+            .as_ref()
+            .is_some_and(|a| a.kind == AiEditKind::AutoFix && a.strength > 0.005);
         let deglare_on = ai_edit
             .as_ref()
             .is_some_and(|a| a.kind == AiEditKind::DeGlare && a.strength > 0.005);
@@ -3174,12 +3177,27 @@ impl AteljeApp {
             .flex()
             .flex_col()
             .gap(px(14.))
-            // Local AI Studio actions (3×2 M3E shape-morphing toggle buttons)
+            // Local AI Studio actions (Auto Fix + 3×2 M3E shape-morphing toggle buttons)
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(8.))
+                    .child(self.m3e_toggle_btn(
+                        t,
+                        "ai-autofix".into(),
+                        "icons/sparkles.svg",
+                        if self.ai_busy == Some(AiEditKind::AutoFix) {
+                            "Cancel".into()
+                        } else {
+                            "Auto Fix".into()
+                        },
+                        autofix_on,
+                        |this, _, _, cx| {
+                            this.toggle_ai_studio_tool(AiEditKind::AutoFix, cx);
+                        },
+                        cx,
+                    ))
                     .child(
                         div()
                             .flex()

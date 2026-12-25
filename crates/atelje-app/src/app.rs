@@ -2314,13 +2314,21 @@ impl AteljeApp {
         let mask = self.photos[photo_idx].recipe.active_mask.clone();
         let path = self.photos[photo_idx].path.clone();
         let out_dir = Config::data_dir().join("edits");
-        let tag = match kind {
+        let tag_base = match kind {
+            AiEditKind::AutoFix => "autofix",
             AiEditKind::DeGlare => "deglare",
             AiEditKind::DeShadow => "deshadow",
             AiEditKind::AiLight => "ailight",
             AiEditKind::AiRefine => "refine",
             AiEditKind::AiDenoise => "aidenoise",
             AiEditKind::CustomPrompt => "prompt",
+        };
+        let is_qwen21 = self.config.ai_model == AiModelChoice::QwenImage21Turbo
+            && self.config.ai.has_model(AiModelChoice::QwenImage21Turbo);
+        let tag = if is_qwen21 {
+            format!("q21_{tag_base}")
+        } else {
+            tag_base.to_string()
         };
         let resolved_prompt = match custom_prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(p) => p,
@@ -2342,7 +2350,8 @@ impl AteljeApp {
         self.erase_menu_open = false;
 
         // Fast-path RAM cache hit -> 0 ms instant apply!
-        let expected_cache = ai_cache_path(&out_dir, &path, &input_img, tag, resolved_prompt, mask.as_ref());
+        let expected_cache =
+            ai_cache_path(&out_dir, &path, &input_img, &tag, resolved_prompt, mask.as_ref());
         if let Some(rgba) = self.ai_layer_cache.get(&expected_cache).cloned() {
             self.ai_layer_fast = Some((expected_cache.clone(), make_fast_preview_src(&rgba)));
             self.push_recipe_undo(photo_idx);
@@ -2484,6 +2493,8 @@ impl AteljeApp {
         let path = self.photos[photo_idx].path.clone();
         let toolchain = self.config.ai.clone();
         let backend = self.config.compute_backend;
+        let ai_model = self.config.ai_model;
+        let warm_ai_server = self.config.warm_ai_server;
         let vram_profile = self.config.vram_profile;
         let out_dir = Config::data_dir().join("edits");
         let tx = self.tx.clone();
@@ -2499,6 +2510,8 @@ impl AteljeApp {
                 mask: &mask,
                 toolchain: &toolchain,
                 backend,
+                ai_model,
+                warm_ai_server,
                 vram_profile,
                 out_dir: &out_dir,
                 cancel: &cancel,

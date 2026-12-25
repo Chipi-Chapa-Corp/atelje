@@ -26,10 +26,11 @@ pub use metadata::{inject_jpeg_metadata, save_jpeg_preserving_metadata};
 pub use pipeline::{
     AiCancelToken, AiEditKind, AiEditLayer, AiEditRequest, AiProgress, AiRunOutcome, BlendMode,
     ColorPickParams, CropDocParams, DocScanMode, DoubleExposureParams, EditRecipe, EraseRequest,
-    MaskData, PickedColor, ToneParams, ai_cache_path, apply_detail_preserving_light_transfer,
-    apply_oklab_color_anchor, compute_ai_cache_key, compute_mask_crop_rect, erase_masked_object,
-    extract_loupe_crop, loupe_crop_rect, parse_sd_cli_progress_line, render_edited, rgba_to_bgra,
-    run_flux2_ai_edit, sample_average_color, segment_at_point, shutdown_ai_server,
+    MaskData, PickedColor, ToneParams, ai_cache_path, align_oklab_to_mask_border,
+    apply_detail_preserving_light_transfer, apply_oklab_color_anchor, compute_ai_cache_key,
+    compute_mask_crop_rect, erase_masked_object, extract_loupe_crop, loupe_crop_rect,
+    parse_sd_cli_progress_line, render_edited, rgba_to_bgra, run_flux2_ai_edit,
+    sample_average_color, segment_at_point, shutdown_ai_server,
 };
 pub use stacks::{
     DESCRIPTOR_DIM, PhotoAnalysis, PhotoStack, analyze_thumbnail, build_stacks, cosine_sim,

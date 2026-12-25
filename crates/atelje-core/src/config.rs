@@ -327,6 +327,12 @@ pub struct AiToolchain {
     #[serde(default)]
     pub qwen_image_21_gguf: Option<PathBuf>,
     #[serde(default)]
+    pub qwen21_llm_gguf: Option<PathBuf>,
+    #[serde(default)]
+    pub qwen21_mmproj_gguf: Option<PathBuf>,
+    #[serde(default)]
+    pub qwen21_vae_path: Option<PathBuf>,
+    #[serde(default)]
     pub flux2_llm_gguf: Option<PathBuf>,
     #[serde(default)]
     pub flux2_vae_path: Option<PathBuf>,
@@ -378,6 +384,52 @@ impl AiToolchain {
                 let p = root.join("models/flux2/flux2_ae.safetensors");
                 if p.exists() {
                     tool.flux2_vae_path = Some(p);
+                }
+            }
+            let q21 = root.join("models/qwen21");
+            if q21.is_dir() {
+                if tool.qwen_image_21_gguf.is_none() {
+                    for name in [
+                        "qwen-image-2.1-turbo-Q4_K_M.gguf",
+                        "qwen-image-2.1-turbo-Q5_K_M.gguf",
+                        "qwen-image-2.1-turbo-Q8_0.gguf",
+                    ] {
+                        let p = q21.join(name);
+                        if p.exists() {
+                            tool.qwen_image_21_gguf = Some(p);
+                            break;
+                        }
+                    }
+                }
+                if tool.qwen21_llm_gguf.is_none() {
+                    for name in [
+                        "Qwen3VL-8B-Instruct-Q4_K_M.gguf",
+                        "Qwen3VL-8B-Instruct-Q8_0.gguf",
+                    ] {
+                        let p = q21.join(name);
+                        if p.exists() {
+                            tool.qwen21_llm_gguf = Some(p);
+                            break;
+                        }
+                    }
+                }
+                if tool.qwen21_mmproj_gguf.is_none() {
+                    for name in [
+                        "mmproj-Qwen3VL-8B-Instruct-F16.gguf",
+                        "mmproj-Qwen3VL-8B-Instruct-Q8_0.gguf",
+                    ] {
+                        let p = q21.join(name);
+                        if p.exists() {
+                            tool.qwen21_mmproj_gguf = Some(p);
+                            break;
+                        }
+                    }
+                }
+                if tool.qwen21_vae_path.is_none() {
+                    let p = q21.join("qwen_image_2.1_vae_bf16.safetensors");
+                    if p.exists() {
+                        tool.qwen21_vae_path = Some(p);
+                    }
                 }
             }
             if tool.removal_lora_path.is_none() {
@@ -495,10 +547,21 @@ impl AiToolchain {
     pub fn has_model(&self, model: AiModelChoice) -> bool {
         match model {
             AiModelChoice::Flux2Klein4B => {
-                self.flux2_klein_gguf.is_some() || self.flux2_klein_q4_gguf.is_some()
+                (self.flux2_klein_gguf.is_some() || self.flux2_klein_q4_gguf.is_some())
+                    && self.flux2_llm_gguf.is_some()
+                    && self.flux2_vae_path.is_some()
             }
-            AiModelChoice::Flux2Klein9B => self.flux2_klein_9b_gguf.is_some(),
-            AiModelChoice::QwenImage21Turbo => self.qwen_image_21_gguf.is_some(),
+            AiModelChoice::Flux2Klein9B => {
+                self.flux2_klein_9b_gguf.is_some()
+                    && self.flux2_llm_gguf.is_some()
+                    && self.flux2_vae_path.is_some()
+            }
+            AiModelChoice::QwenImage21Turbo => {
+                self.qwen_image_21_gguf.is_some()
+                    && self.qwen21_llm_gguf.is_some()
+                    && self.qwen21_mmproj_gguf.is_some()
+                    && self.qwen21_vae_path.is_some()
+            }
         }
     }
 
@@ -543,9 +606,8 @@ impl AiToolchain {
 
     pub fn has_flux2_edit(&self) -> bool {
         (self.sd_cli_path.is_some() || self.sd_rocm_dir.is_some())
-            && (self.flux2_klein_gguf.is_some() || self.flux2_klein_q4_gguf.is_some())
-            && self.flux2_llm_gguf.is_some()
-            && self.flux2_vae_path.is_some()
+            && (self.has_model(AiModelChoice::Flux2Klein4B)
+                || self.has_model(AiModelChoice::QwenImage21Turbo))
     }
 }
 
@@ -663,10 +725,19 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         let gpu = GpuInfo::detect();
+        let ai = AiToolchain::discover();
+        let vram_profile = VramProfile::recommended_for_vram(gpu.vram_gb);
+        let ai_model = if ai.has_model(AiModelChoice::Flux2Klein4B) {
+            AiModelChoice::Flux2Klein4B
+        } else if ai.has_model(AiModelChoice::QwenImage21Turbo) {
+            AiModelChoice::QwenImage21Turbo
+        } else {
+            AiModelChoice::Flux2Klein4B
+        };
         Self {
-            vram_profile: VramProfile::recommended_for_vram(gpu.vram_gb),
+            vram_profile,
             compute_backend: ComputeBackend::Auto,
-            ai_model: AiModelChoice::Flux2Klein4B,
+            ai_model,
             warm_ai_server: true,
             theme_mode: ThemeMode::MonoChalk,
             window_controls: WindowControlsMode::Auto,
@@ -675,7 +746,7 @@ impl Default for Config {
             last_folder: None,
             gphotos_slot: None,
             similarity_threshold: 0.87,
-            ai: AiToolchain::discover(),
+            ai,
         }
     }
 }
@@ -705,16 +776,24 @@ impl Config {
         if path.exists() {
             let text = fs::read_to_string(path)?;
             if let Ok(mut cfg) = toml::from_str::<Self>(&text) {
-                let discovered = AiToolchain::discover();
-                if cfg.ai.sd_cli_path.is_none()
+                let stale_paths = cfg
+                    .ai
+                    .flux2_vae_path
+                    .as_ref()
+                    .is_some_and(|p| !p.exists())
+                    || cfg.ai.sd_rocm_dir.as_ref().is_some_and(|p| !p.exists());
+                if stale_paths
+                    || cfg.ai.sd_cli_path.is_none()
                     || cfg.ai.sd_server_path.is_none()
                     || cfg.ai.sd_rocm_dir.is_none()
                     || cfg.ai.flux2_klein_gguf.is_none()
                     || cfg.ai.flux2_klein_q4_gguf.is_none()
+                    || cfg.ai.qwen_image_21_gguf.is_none()
+                    || cfg.ai.qwen21_llm_gguf.is_none()
                     || cfg.ai.flux_clip_l_path.is_none()
                     || cfg.ai.flux_t5xxl_path.is_none()
                 {
-                    cfg.ai = discovered;
+                    cfg.ai = AiToolchain::discover();
                 }
                 return Ok(cfg);
             }

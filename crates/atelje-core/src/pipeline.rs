@@ -285,6 +285,7 @@ impl MaskData {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AiEditKind {
+    AutoFix,
     DeGlare,
     DeShadow,
     AiLight,
@@ -296,6 +297,7 @@ pub enum AiEditKind {
 impl AiEditKind {
     pub fn default_label(self) -> &'static str {
         match self {
+            Self::AutoFix => "Auto Fix",
             Self::DeGlare => "De-glare",
             Self::DeShadow => "De-shadow",
             Self::AiLight => "AI Light",
@@ -307,8 +309,9 @@ impl AiEditKind {
 
     pub fn default_strength(self) -> f32 {
         match self {
-            Self::AiLight => 0.85,
-            Self::DeGlare
+            Self::AiLight => 0.90,
+            Self::AutoFix
+            | Self::DeGlare
             | Self::DeShadow
             | Self::AiRefine
             | Self::AiDenoise
@@ -318,10 +321,11 @@ impl AiEditKind {
 
     pub fn default_prompt(self) -> &'static str {
         match self {
-            Self::DeGlare => "Remove all bright specular light glare, glossy reflections, and window glass reflections completely, revealing the clean surface behind while keeping every detail, text, texture, and color completely identical and sharp.",
-            Self::DeShadow => "Remove harsh dark cast shadows so the shadowed surface has even natural daylight matching the sunlit areas. Keep all objects, textures, text, and colors completely identical and unchanged.",
-            Self::AiLight => "Correct the lighting, atmospheric haze, white balance, and exposure naturally like a subtle realistic professional photo grade. Keep realistic natural colors without oversaturation or artificial HDR look, and keep every object, face, and fine detail identical.",
-            Self::AiRefine => "Upscale, fix quality, remove blur and digital noise, restore crisp natural sharpness and clean textures while keeping exact same scene, subjects, text, and colors.",
+            Self::AutoFix => "Remove glare, haze, and digital noise, balance lighting naturally, and restore crisp detail while keeping the exact same scene, subjects, and authentic colors unchanged.",
+            Self::DeGlare => "Remove reflections and glare from glass and shiny surfaces cleanly while keeping all text, textures, and exact original colors unchanged.",
+            Self::DeShadow => "Remove harsh dark cast shadows so lighting is even natural daylight matching sunlit areas while keeping all objects, textures, text, and colors completely unchanged.",
+            Self::AiLight => "Fix harsh lighting, atmospheric haze, and exposure naturally while preserving authentic realistic colors and every detail unchanged.",
+            Self::AiRefine => "Upscale, fix quality, remove motion blur and digital noise, restore crisp natural sharpness while keeping exact same scene, subjects, text, and colors.",
             Self::AiDenoise => "Denoise, remove digital sensor noise and color grain cleanly, change nothing, keep exact same colors, lighting, sharp textures, and every detail completely identical.",
             Self::CustomPrompt => "",
         }
@@ -1312,12 +1316,18 @@ fn base64_decode(input: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+const QWEN21_TURBO_SIGMAS: [f32; 9] = [
+    1.0, 0.978_453, 0.954_18, 0.926_626, 0.895_08, 0.845_148, 0.704_534, 0.414_568, 0.0,
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SdServerKey {
     server_bin: PathBuf,
     backend: ComputeBackend,
+    ai_model: AiModelChoice,
     diffusion_model: PathBuf,
     llm: PathBuf,
+    llm_vision: Option<PathBuf>,
     vae: PathBuf,
     vram_profile: VramProfile,
 }
@@ -1382,6 +1392,10 @@ fn ensure_warm_sd_server(
         fraction: 0.08,
     });
 
+    let is_qwen21 = key.ai_model == AiModelChoice::QwenImage21Turbo;
+    let needs_offload = key.vram_profile.offload_to_cpu()
+        || (is_qwen21 && !matches!(key.vram_profile, VramProfile::Pro | VramProfile::Monster));
+
     let mut cmd = Command::new(&key.server_bin);
     configure_sd_env(&mut cmd, &key.server_bin, key.backend);
     cmd.args([
@@ -1402,10 +1416,16 @@ fn ensure_warm_sd_server(
         "--weight-residency-ttl",
         &key.vram_profile.weight_residency_ttl().to_string(),
     ]);
-    if key.vram_profile.eager_load() {
+    if let Some(vis) = &key.llm_vision {
+        cmd.args(["--llm_vision", &vis.to_string_lossy()]);
+    }
+    if is_qwen21 {
+        cmd.args(["--model-args", "qwen_image_2_1_prefix_cache_type=q8_0"]);
+    }
+    if key.vram_profile.eager_load() && !needs_offload {
         cmd.arg("--eager-load");
     }
-    if key.vram_profile.offload_to_cpu() {
+    if needs_offload {
         cmd.arg("--offload-to-cpu");
     }
     cmd.stdout(Stdio::null()).stderr(Stdio::null());
@@ -1460,6 +1480,7 @@ fn run_flux2_via_warm_server(params: WarmGenParams<'_>) -> Result<Option<RgbaIma
         cancel,
         on_progress,
     } = params;
+    let is_qwen21 = key.ai_model == AiModelChoice::QwenImage21Turbo;
     let Some(port) = ensure_warm_sd_server(key, cancel, on_progress)? else {
         return Ok(None);
     };
@@ -1468,6 +1489,11 @@ fn run_flux2_via_warm_server(params: WarmGenParams<'_>) -> Result<Option<RgbaIma
         .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)?;
     let img_b64 = base64_encode(&png_bytes);
 
+    let custom_sigmas: Vec<f32> = if is_qwen21 && steps == 8 {
+        QWEN21_TURBO_SIGMAS.to_vec()
+    } else {
+        Vec::new()
+    };
     let payload = serde_json::json!({
         "prompt": prompt,
         "width": w,
@@ -1477,6 +1503,7 @@ fn run_flux2_via_warm_server(params: WarmGenParams<'_>) -> Result<Option<RgbaIma
         "sample_params": {
             "sample_method": "euler",
             "sample_steps": steps,
+            "custom_sigmas": custom_sigmas,
             "guidance": { "txt_cfg": 1.0 }
         },
         "output_format": "png"
@@ -1981,6 +2008,108 @@ pub fn apply_detail_preserving_light_transfer(
         .unwrap_or_else(|| src_full.clone())
 }
 
+/// Aligns a generated crop's Oklab (L, a, b) color and exposure to match the exact surrounding
+/// unmasked border pixels of `orig`, eliminating tonal seams and color drift inside masked edits.
+pub fn align_oklab_to_mask_border(
+    orig: &RgbaImage,
+    generated: &RgbaImage,
+    mask: &MaskData,
+    crop_rect: Option<(u32, u32, u32, u32)>,
+    full_w: u32,
+    full_h: u32,
+) -> RgbaImage {
+    let w = orig.width();
+    let h = orig.height();
+    let gen_rs = if generated.width() == w && generated.height() == h {
+        generated.clone()
+    } else {
+        image::imageops::resize(generated, w, h, image::imageops::FilterType::Lanczos3)
+    };
+    let (cx, cy) = crop_rect.map_or((0, 0), |(x, y, _, _)| (x, y));
+    let fw = full_w.max(1) as f32;
+    let fh = full_h.max(1) as f32;
+    let stride = ((w * h) / 60_000).max(1) as usize;
+
+    let mut gl = Vec::with_capacity(2048);
+    let mut ga = Vec::with_capacity(2048);
+    let mut gb = Vec::with_capacity(2048);
+    let mut sl = Vec::with_capacity(2048);
+    let mut sa = Vec::with_capacity(2048);
+    let mut sb = Vec::with_capacity(2048);
+
+    let s_raw = orig.as_raw();
+    let g_raw = gen_rs.as_raw();
+    let total_px = (w as usize) * (h as usize);
+    for idx in (0..total_px).step_by(stride) {
+        let x = (idx % w as usize) as u32;
+        let y = (idx / w as usize) as u32;
+        let u = (cx + x) as f32 / fw;
+        let v = (cy + y) as f32 / fh;
+        // Sample unmasked reference pixels outside the soft feather edge
+        if mask.sample(u, v) < 0.04 {
+            let off = idx * 4;
+            let (l0, a0, b0) = rgb_to_oklab(
+                s_raw[off] as f32 / 255.0,
+                s_raw[off + 1] as f32 / 255.0,
+                s_raw[off + 2] as f32 / 255.0,
+            );
+            let (l1, a1, b1) = rgb_to_oklab(
+                g_raw[off] as f32 / 255.0,
+                g_raw[off + 1] as f32 / 255.0,
+                g_raw[off + 2] as f32 / 255.0,
+            );
+            sl.push(l0);
+            sa.push(a0);
+            sb.push(b0);
+            gl.push(l1);
+            ga.push(a1);
+            gb.push(b1);
+        }
+    }
+    if sl.len() < 48 {
+        return gen_rs;
+    }
+
+    let fit_channel = |mut gv: Vec<f32>, mut sv: Vec<f32>, lo: f32, hi: f32| -> (f32, f32, f32) {
+        let mg = percentile_f32(&mut gv, 0.5);
+        let ms = percentile_f32(&mut sv, 0.5);
+        let mut dg: Vec<f32> = gv.iter().map(|v| (v - mg).abs()).collect();
+        let mut ds: Vec<f32> = sv.iter().map(|v| (v - ms).abs()).collect();
+        let sg = percentile_f32(&mut dg, 0.75) + 1e-4;
+        let ss = percentile_f32(&mut ds, 0.75) + 1e-4;
+        (mg, ms, (ss / sg).clamp(lo, hi))
+    };
+
+    let (mgl, msl, kl) = fit_channel(gl, sl, 0.85, 1.18);
+    let (mga, msa, ka) = fit_channel(ga, sa, 0.80, 1.25);
+    let (mgb, msb, kb) = fit_channel(gb, sb, 0.80, 1.25);
+
+    let mut out = vec![255u8; total_px * 4];
+    out.par_chunks_mut(w as usize * 4)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let row_off = y * w as usize * 4;
+            for x in 0..w as usize {
+                let i = row_off + x * 4;
+                let o = x * 4;
+                let (l, a, b) = rgb_to_oklab(
+                    g_raw[i] as f32 / 255.0,
+                    g_raw[i + 1] as f32 / 255.0,
+                    g_raw[i + 2] as f32 / 255.0,
+                );
+                let nl = ((l - mgl) * kl + msl).clamp(0.0, 1.0);
+                let na = (a - mga) * ka + msa;
+                let nb = (b - mgb) * kb + msb;
+                let (r, g, bl) = oklab_to_rgb(nl, na, nb);
+                row[o] = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
+                row[o + 1] = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
+                row[o + 2] = (bl.clamp(0.0, 1.0) * 255.0).round() as u8;
+                row[o + 3] = 255;
+            }
+        });
+    RgbaImage::from_raw(w, h, out).unwrap_or(gen_rs)
+}
+
 fn composite_through_mask(src: &RgbaImage, edited: &RgbaImage, mask: &MaskData) -> RgbaImage {
     let w = src.width() as usize;
     let h = src.height() as usize;
@@ -2280,7 +2409,8 @@ pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<AiRunOutcome> {
         cancel,
         on_progress,
     } = req;
-    let tag = match kind {
+    let tag_base = match kind {
+        AiEditKind::AutoFix => "autofix",
         AiEditKind::DeGlare => "deglare",
         AiEditKind::DeShadow => "deshadow",
         AiEditKind::AiLight => "ailight",
@@ -2288,12 +2418,25 @@ pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<AiRunOutcome> {
         AiEditKind::AiDenoise => "aidenoise",
         AiEditKind::CustomPrompt => "prompt",
     };
+    let effective_model = if toolchain.has_model(ai_model) {
+        ai_model
+    } else if toolchain.has_model(AiModelChoice::Flux2Klein4B) {
+        AiModelChoice::Flux2Klein4B
+    } else {
+        AiModelChoice::QwenImage21Turbo
+    };
+    let is_qwen21 = effective_model == AiModelChoice::QwenImage21Turbo;
+    let tag = if is_qwen21 {
+        format!("q21_{tag_base}")
+    } else {
+        tag_base.to_string()
+    };
     let prompt = match custom_prompt.map(str::trim).filter(|s| !s.is_empty()) {
         Some(p) => p,
         None => kind.default_prompt(),
     };
 
-    let cache_path = ai_cache_path(out_dir, src_path, src_img, tag, prompt, mask);
+    let cache_path = ai_cache_path(out_dir, src_path, src_img, &tag, prompt, mask);
     if cache_path.is_file() {
         return Ok(AiRunOutcome::Completed {
             path: cache_path,
@@ -2303,16 +2446,33 @@ pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<AiRunOutcome> {
 
     let resolved_backend = toolchain.resolve_backend(backend);
     let flux2 = toolchain
-        .diffusion_model_for(ai_model, vram_profile, resolved_backend)
-        .ok_or_else(|| anyhow::anyhow!("FLUX.2 diffusion GGUF not found"))?;
-    let llm = toolchain
-        .flux2_llm_gguf
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("Qwen3-4B GGUF text encoder not found"))?;
-    let vae = toolchain
-        .flux2_vae_path
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("FLUX.2 VAE not found"))?;
+        .diffusion_model_for(effective_model, vram_profile, resolved_backend)
+        .ok_or_else(|| anyhow::anyhow!("AI diffusion GGUF not found"))?;
+    let (llm, llm_vision, vae) = if is_qwen21 {
+        (
+            toolchain
+                .qwen21_llm_gguf
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Qwen3-VL-8B GGUF not found"))?,
+            toolchain.qwen21_mmproj_gguf.clone(),
+            toolchain
+                .qwen21_vae_path
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Qwen Image 2.1 VAE not found"))?,
+        )
+    } else {
+        (
+            toolchain
+                .flux2_llm_gguf
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Qwen3-4B GGUF text encoder not found"))?,
+            None,
+            toolchain
+                .flux2_vae_path
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("FLUX.2 VAE not found"))?,
+        )
+    };
 
     if let Some(parent) = cache_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -2336,15 +2496,17 @@ pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<AiRunOutcome> {
 
     let is_refine = kind == AiEditKind::AiRefine;
     let max_side = if crop_rect.is_some() {
-        vram_profile.max_edit_side(is_refine).min(768.0)
+        let cap = if is_qwen21 { 576.0 } else { 768.0 };
+        vram_profile.max_edit_side(is_refine).min(cap)
     } else {
         vram_profile.max_edit_side(is_refine)
     };
+    let align = if is_qwen21 { 32u32 } else { 16u32 };
     let scale = (max_side / work_src.width().max(work_src.height()).max(1) as f32).min(1.0);
-    let w = ((((work_src.width() as f32 * scale) as u32) / 16) * 16).max(256);
-    let h = ((((work_src.height() as f32 * scale) as u32) / 16) * 16).max(256);
+    let w = ((((work_src.width() as f32 * scale) as u32) / align) * align).max(256);
+    let h = ((((work_src.height() as f32 * scale) as u32) / align) * align).max(256);
     let resized = image::imageops::resize(&work_src, w, h, image::imageops::FilterType::Lanczos3);
-    let steps = vram_profile.sample_steps(ai_model.default_steps());
+    let steps = vram_profile.sample_steps(effective_model.default_steps());
 
     let mut gen_opt: Option<RgbaImage> = None;
     if warm_ai_server
@@ -2354,8 +2516,10 @@ pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<AiRunOutcome> {
         let key = SdServerKey {
             server_bin,
             backend: resolved_backend,
+            ai_model: effective_model,
             diffusion_model: flux2.clone(),
             llm: llm.clone(),
+            llm_vision: llm_vision.clone(),
             vae: vae.clone(),
             vram_profile,
         };
@@ -2416,7 +2580,20 @@ pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<AiRunOutcome> {
             "-o",
             &raw_out.to_string_lossy(),
         ]);
-        if vram_profile.offload_to_cpu() {
+        if let Some(vis) = &llm_vision {
+            cmd.args(["--llm_vision", &vis.to_string_lossy()]);
+        }
+        if is_qwen21 {
+            cmd.args([
+                "--sigmas",
+                "qwen-image-2.1-turbo",
+                "--model-args",
+                "qwen_image_2_1_prefix_cache_type=q8_0",
+            ]);
+        }
+        if vram_profile.offload_to_cpu()
+            || (is_qwen21 && !matches!(vram_profile, VramProfile::Pro | VramProfile::Monster))
+        {
             cmd.arg("--offload-to-cpu");
         }
 
@@ -2427,7 +2604,7 @@ pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<AiRunOutcome> {
             return Ok(AiRunOutcome::Cancelled);
         }
         if !raw_out.exists() {
-            anyhow::bail!("FLUX.2 edit produced no output image");
+            anyhow::bail!("AI edit produced no output image");
         }
         let img = image::open(&raw_out)?.to_rgba8();
         let _ = std::fs::remove_file(&raw_out);
@@ -2443,21 +2620,35 @@ pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<AiRunOutcome> {
         fraction: 0.96,
     });
 
-    let crop_processed = match kind {
-        AiEditKind::DeGlare => apply_oklab_color_anchor(&work_src, &gen_rgba, false),
-        AiEditKind::DeShadow => apply_oklab_color_anchor(&work_src, &gen_rgba, true),
-        AiEditKind::AiLight => apply_detail_preserving_light_transfer(&work_src, &gen_rgba),
-        AiEditKind::AiDenoise => apply_oklab_global_color_match(&work_src, &gen_rgba),
-        AiEditKind::AiRefine | AiEditKind::CustomPrompt => {
-            if gen_rgba.width() == work_src.width() && gen_rgba.height() == work_src.height() {
-                gen_rgba
-            } else {
-                image::imageops::resize(
-                    &gen_rgba,
-                    work_src.width(),
-                    work_src.height(),
-                    image::imageops::FilterType::Lanczos3,
-                )
+    let crop_processed = if let Some(m) = mask {
+        // Mask-border ring Oklab lock prevents color/exposure drift & tonal seams inside masks!
+        align_oklab_to_mask_border(
+            &work_src,
+            &gen_rgba,
+            m,
+            crop_rect,
+            src_img.width(),
+            src_img.height(),
+        )
+    } else {
+        match kind {
+            AiEditKind::DeShadow => apply_oklab_color_anchor(&work_src, &gen_rgba, true),
+            AiEditKind::AiDenoise => apply_oklab_global_color_match(&work_src, &gen_rgba),
+            AiEditKind::DeGlare
+            | AiEditKind::AiLight
+            | AiEditKind::AutoFix
+            | AiEditKind::AiRefine
+            | AiEditKind::CustomPrompt => {
+                if gen_rgba.width() == work_src.width() && gen_rgba.height() == work_src.height() {
+                    gen_rgba
+                } else {
+                    image::imageops::resize(
+                        &gen_rgba,
+                        work_src.width(),
+                        work_src.height(),
+                        image::imageops::FilterType::Lanczos3,
+                    )
+                }
             }
         }
     };
@@ -2493,6 +2684,8 @@ pub struct EraseRequest<'a> {
     pub mask: &'a MaskData,
     pub toolchain: &'a AiToolchain,
     pub backend: ComputeBackend,
+    pub ai_model: AiModelChoice,
+    pub warm_ai_server: bool,
     pub vram_profile: VramProfile,
     pub out_dir: &'a Path,
     pub cancel: &'a AiCancelToken,
@@ -2506,12 +2699,21 @@ pub fn erase_masked_object(req: EraseRequest<'_>) -> Result<AiRunOutcome> {
         mask,
         toolchain,
         backend,
+        ai_model,
+        warm_ai_server,
         vram_profile,
         out_dir,
         cancel,
         on_progress,
     } = req;
-    let cache_path = ai_cache_path(out_dir, src_path, src_img, "erase", "", Some(mask));
+    let use_qwen21_erase = ai_model == AiModelChoice::QwenImage21Turbo
+        && toolchain.has_model(AiModelChoice::QwenImage21Turbo);
+    let cache_tag = if use_qwen21_erase {
+        "q21_erase"
+    } else {
+        "erase"
+    };
+    let cache_path = ai_cache_path(out_dir, src_path, src_img, cache_tag, "", Some(mask));
     if cache_path.is_file() {
         return Ok(AiRunOutcome::Completed {
             path: cache_path,
@@ -2520,6 +2722,50 @@ pub fn erase_masked_object(req: EraseRequest<'_>) -> Result<AiRunOutcome> {
     }
     if let Some(parent) = cache_path.parent() {
         std::fs::create_dir_all(parent)?;
+    }
+
+    if use_qwen21_erase {
+        // Pre-neutralize the masked area with smooth neighbor diffusion so Qwen3-VL-8B sees
+        // the exact region to remove cleanly without requiring any user-typed object description!
+        let pre_filled = fast_diffusion_inpaint(src_img, mask);
+        let erase_prompt = "Remove the blurred masked region cleanly and seamlessly reconstruct the natural background surface, textures, and lighting while keeping all surrounding subjects and colors completely identical.";
+        if let Ok(outcome) = run_flux2_ai_edit(AiEditRequest {
+            src_path,
+            src_img: &pre_filled,
+            kind: AiEditKind::CustomPrompt,
+            custom_prompt: Some(erase_prompt),
+            mask: Some(mask),
+            toolchain,
+            vram_profile,
+            backend,
+            ai_model: AiModelChoice::QwenImage21Turbo,
+            warm_ai_server,
+            out_dir,
+            cancel,
+            on_progress,
+        }) {
+            match outcome {
+                AiRunOutcome::Cancelled => return Ok(AiRunOutcome::Cancelled),
+                AiRunOutcome::Completed { path, from_cache } => {
+                    // Composite strictly through mask onto original un-blurred src_img!
+                    let edited = image::open(&path)?.to_rgba8();
+                    let aligned = align_oklab_to_mask_border(
+                        src_img,
+                        &edited,
+                        mask,
+                        None,
+                        src_img.width(),
+                        src_img.height(),
+                    );
+                    let final_img = composite_through_mask(src_img, &aligned, mask);
+                    final_img.save(&cache_path)?;
+                    return Ok(AiRunOutcome::Completed {
+                        path: cache_path,
+                        from_cache,
+                    });
+                }
+            }
+        }
     }
 
     if toolchain.has_flux_erase() {
@@ -3104,5 +3350,28 @@ mod tests {
             base64_decode(&format!("data:image/png;base64,{enc}")).unwrap(),
             sample
         );
+    }
+
+    #[test]
+    fn mask_border_color_lock_cancels_color_and_exposure_drift() {
+        let orig = RgbaImage::from_pixel(64, 64, Rgba([160, 140, 110, 255]));
+        // Simulated drifted model output: brighter + strong magenta/blue tint shift
+        let drifted = RgbaImage::from_pixel(64, 64, Rgba([205, 160, 165, 255]));
+        let mut mask = MaskData {
+            width: 64,
+            height: 64,
+            alpha: vec![0; 64 * 64],
+            inverted: false,
+        };
+        for y in 24..40 {
+            for x in 24..40 {
+                mask.alpha[y * 64 + x] = 255;
+            }
+        }
+        let aligned = align_oklab_to_mask_border(&orig, &drifted, &mask, None, 64, 64);
+        let p = aligned.get_pixel(32, 32);
+        assert!((p[0] as i32 - 160).abs() <= 4, "R drift: {}", p[0]);
+        assert!((p[1] as i32 - 140).abs() <= 4, "G drift: {}", p[1]);
+        assert!((p[2] as i32 - 110).abs() <= 4, "B drift: {}", p[2]);
     }
 }

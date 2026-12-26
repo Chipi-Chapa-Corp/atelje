@@ -3080,7 +3080,7 @@ impl AteljeApp {
                                         })),
                                 )
                             })
-                            // Gemini-imagegen-style full-photo animated aurora shimmer overlay (single source of progress + Cancel!)
+                            // True Gaussian-frosted Gemini iridescent shimmer canvas (zero hard circles/boxes!)
                             .when(ai_busy, |el| {
                                 let phase = self.ai_anim_phase;
                                 let prog = self.ai_progress.clone().unwrap_or(atelje_core::AiProgress {
@@ -3092,16 +3092,8 @@ impl AteljeApp {
                                     fraction: 0.08,
                                 });
                                 let frac = prog.fraction.clamp(0.05, 0.99);
-                                // Smoothly drifting iridescent aurora orbs & diagonal light sheen across the whole photo
-                                let orb1_x = ((phase * 0.72).sin() * 0.34 + 0.28) * disp_w;
-                                let orb1_y = ((phase * 0.54).cos() * 0.28 + 0.30) * disp_h;
-                                let orb2_x = ((phase * 0.61 + 2.1).cos() * 0.34 + 0.68) * disp_w;
-                                let orb2_y = ((phase * 0.68 + 1.2).sin() * 0.28 + 0.66) * disp_h;
-                                let orb3_x = ((phase * 0.48 + 4.0).sin() * 0.30 + 0.50) * disp_w;
-                                let orb3_y = ((phase * 0.80 + 0.5).cos() * 0.25 + 0.48) * disp_h;
-                                let sweep_x = (((phase * 0.46) % 1.6) - 0.3) * disp_w;
-                                let pulse = 0.78 + 0.22 * (phase * 3.1).sin();
-                                let orb_sz = disp_w.min(disp_h).clamp(240.0, 560.0);
+                                let pulse = 0.80 + 0.20 * (phase * 2.8).sin();
+                                let shimmer = self.ai_shimmer_frame.clone();
 
                                 el.child(
                                     div()
@@ -3113,49 +3105,14 @@ impl AteljeApp {
                                         .inset_0()
                                         .rounded(px(photo_radius))
                                         .overflow_hidden()
-                                        .bg(theme::hex_alpha(0x0B0D14, 0x72))
-                                        // Drifting iridescent Gemini-style color mist layers
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .left(px(orb1_x - orb_sz * 0.6))
-                                                .top(px(orb1_y - orb_sz * 0.6))
-                                                .w(px(orb_sz * 1.2))
-                                                .h(px(orb_sz * 1.2))
-                                                .rounded_full()
-                                                .bg(theme::hex_alpha(0x6C9BFF, 0x3A)),
-                                        )
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .left(px(orb2_x - orb_sz * 0.55))
-                                                .top(px(orb2_y - orb_sz * 0.55))
-                                                .w(px(orb_sz * 1.1))
-                                                .h(px(orb_sz * 1.1))
-                                                .rounded_full()
-                                                .bg(theme::hex_alpha(0xB985FF, 0x36)),
-                                        )
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .left(px(orb3_x - orb_sz * 0.45))
-                                                .top(px(orb3_y - orb_sz * 0.45))
-                                                .w(px(orb_sz * 0.9))
-                                                .h(px(orb_sz * 0.9))
-                                                .rounded_full()
-                                                .bg(theme::hex_alpha(0x6EE7E7, 0x2E)),
-                                        )
-                                        // Luminous sweeping shimmer band
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .top_0()
-                                                .bottom_0()
-                                                .left(px(sweep_x - disp_w * 0.14))
-                                                .w(px(disp_w * 0.28))
-                                                .bg(theme::hex_alpha(0xFFFFFF, 0x16)),
-                                        )
-                                        // Centered clean status + smooth progress + Cancel pill
+                                        .when_some(shimmer, |layer, im| {
+                                            layer.child(
+                                                img(im)
+                                                    .size_full()
+                                                    .rounded(px(photo_radius))
+                                                    .object_fit(ObjectFit::Fill),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .absolute()
@@ -3164,57 +3121,54 @@ impl AteljeApp {
                                                 .flex_col()
                                                 .items_center()
                                                 .justify_center()
-                                                .gap(px(14.))
+                                                .gap(px(12.))
                                                 .child(
                                                     div()
-                                                        .w(px(54.))
-                                                        .h(px(54.))
-                                                        .rounded_full()
-                                                        .bg(theme::hex_alpha(0x161822, 0xC8))
-                                                        .border_1()
-                                                        .border_color(theme::hex_alpha(0xFFFFFF, 0x33))
-                                                        .opacity(pulse)
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .child(icon(
-                                                            "icons/sparkles.svg",
-                                                            px(26.),
-                                                            theme::hex(0xE8ECFF),
-                                                        )),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .px(px(20.))
-                                                        .py(px(14.))
+                                                        .px(px(22.))
+                                                        .py(px(16.))
                                                         .rounded(px(22.))
-                                                        .bg(theme::hex_alpha(0x13151C, 0xD8))
+                                                        .bg(theme::hex_alpha(0x12131A, 0xCC))
                                                         .border_1()
-                                                        .border_color(theme::hex_alpha(0xFFFFFF, 0x22))
+                                                        .border_color(theme::hex_alpha(0xFFFFFF, 0x1F))
                                                         .shadow(theme::dialog_shadow())
                                                         .flex()
                                                         .flex_col()
                                                         .items_center()
-                                                        .gap(px(10.))
+                                                        .gap(px(11.))
                                                         .child(
                                                             div()
-                                                                .text_size(px(16.))
-                                                                .font_weight(FontWeight::BOLD)
-                                                                .text_color(theme::hex(0xF5F6FA))
-                                                                .child(prog.stage),
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(px(9.))
+                                                                .child(
+                                                                    div()
+                                                                        .opacity(pulse)
+                                                                        .child(icon(
+                                                                            "icons/sparkles.svg",
+                                                                            px(18.),
+                                                                            theme::hex(0xDCE6FF),
+                                                                        )),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(15.))
+                                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                                        .text_color(theme::hex(0xF5F6FA))
+                                                                        .child(prog.stage),
+                                                                ),
                                                         )
                                                         .child(
                                                             div()
                                                                 .w(px(210.))
-                                                                .h(px(5.))
+                                                                .h(px(4.))
                                                                 .rounded_full()
-                                                                .bg(theme::hex_alpha(0xFFFFFF, 0x24))
+                                                                .bg(theme::hex_alpha(0xFFFFFF, 0x22))
                                                                 .child(
                                                                     div()
                                                                         .h_full()
                                                                         .w(relative(frac))
                                                                         .rounded_full()
-                                                                        .bg(theme::hex(0xDCE6FF)),
+                                                                        .bg(theme::hex(0xE0E8FF)),
                                                                 ),
                                                         ),
                                                 )
@@ -3225,24 +3179,24 @@ impl AteljeApp {
                                                             this.cancel_active_ai(cx);
                                                         }))
                                                         .cursor_pointer()
-                                                        .h(px(38.))
-                                                        .px(px(18.))
+                                                        .h(px(36.))
+                                                        .px(px(16.))
                                                         .rounded_full()
-                                                        .bg(theme::hex_alpha(0x1B1D26, 0xE6))
-                                                        .hover(|s| s.bg(theme::hex_alpha(0x2B2E3B, 0xF5)))
+                                                        .bg(theme::hex_alpha(0x161822, 0xCC))
+                                                        .hover(|s| s.bg(theme::hex_alpha(0x282B3A, 0xEC)))
                                                         .border_1()
-                                                        .border_color(theme::hex_alpha(0xFFFFFF, 0x2A))
+                                                        .border_color(theme::hex_alpha(0xFFFFFF, 0x22))
                                                         .flex()
                                                         .items_center()
-                                                        .gap(px(7.))
+                                                        .gap(px(6.))
                                                         .child(icon(
                                                             "icons/x.svg",
-                                                            px(14.),
+                                                            px(13.),
                                                             theme::hex(0xF3F4F8),
                                                         ))
                                                         .child(
                                                             div()
-                                                                .text_size(px(14.))
+                                                                .text_size(px(13.))
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .text_color(theme::hex(0xF3F4F8))
                                                                 .child("Cancel"),

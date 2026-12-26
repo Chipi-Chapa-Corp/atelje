@@ -11,9 +11,10 @@ use atelje_core::{
     HotkeyPreset, IssueKind, M3Scheme, MaskData, PhotoDecision, PhotoItem, PhotoStack, SourceKind,
     SubfolderEntry, ThemeMode, VramProfile, WindowControlsMode, ai_cache_path, analyze_thumbnail,
     apply_cull_to_trash, build_stacks, detect_adb_devices, erase_masked_object, extract_seed_rgb,
-    inspect_thumbnail, load_album_cache, render_edited, rgba_to_bgra, run_flux2_ai_edit,
-    sample_average_color, save_album_cache, save_album_state, save_jpeg_preserving_metadata,
-    scan_folder, scan_subfolders, segment_at_point, shutdown_ai_server, sync_adb_album,
+    inspect_thumbnail, load_album_cache, make_frosted_base, render_edited,
+    render_gemini_shimmer_bgra, rgba_to_bgra, run_flux2_ai_edit, sample_average_color,
+    save_album_cache, save_album_state, save_jpeg_preserving_metadata, scan_folder,
+    scan_subfolders, segment_at_point, shutdown_ai_server, sync_adb_album,
 };
 use gpui::{
     Context, FocusHandle, Focusable, KeyDownEvent, KeyUpEvent, RenderImage, ScrollDelta,
@@ -411,6 +412,9 @@ pub struct AteljeApp {
     pub ai_started_at: Option<Instant>,
     pub ai_anim_phase: f32,
     ai_anim_pending: bool,
+    ai_frosted_base: Option<RgbaImage>,
+    pub ai_shimmer_frame: Option<Arc<RenderImage>>,
+    ai_shimmer_last_tick: Option<Instant>,
     pub ai_prompt_text: String,
     pub ai_prompt_focused: bool,
     pub ai_layer_cache: HashMap<PathBuf, Arc<RgbaImage>>,
@@ -575,6 +579,9 @@ impl AteljeApp {
             ai_started_at: None,
             ai_anim_phase: 0.0,
             ai_anim_pending: false,
+            ai_frosted_base: None,
+            ai_shimmer_frame: None,
+            ai_shimmer_last_tick: None,
             ai_prompt_text: String::new(),
             ai_prompt_focused: false,
             ai_layer_cache: HashMap::new(),
@@ -1198,6 +1205,9 @@ impl AteljeApp {
                     self.ai_cancel = None;
                     self.ai_progress = None;
                     self.ai_started_at = None;
+                    self.ai_frosted_base = None;
+                    self.ai_shimmer_frame = None;
+                    self.ai_shimmer_last_tick = None;
                     match result {
                         Ok(AiRunOutcome::Cancelled) => {
                             self.set_toast("Erase cancelled", cx);
@@ -1246,6 +1256,9 @@ impl AteljeApp {
                     self.ai_cancel = None;
                     self.ai_progress = None;
                     self.ai_started_at = None;
+                    self.ai_frosted_base = None;
+                    self.ai_shimmer_frame = None;
+                    self.ai_shimmer_last_tick = None;
                     match result {
                         Ok((AiRunOutcome::Cancelled, _)) => {
                             self.set_toast(format!("{label} cancelled"), cx);
@@ -1842,7 +1855,16 @@ impl AteljeApp {
     pub fn tick_darkroom_fade(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_ai_busy() {
             let start = *self.ai_started_at.get_or_insert_with(Instant::now);
+            let now = Instant::now();
             self.ai_anim_phase = start.elapsed().as_secs_f32();
+            let should_render = self
+                .ai_shimmer_last_tick
+                .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(30));
+            if should_render && let Some(base) = &self.ai_frosted_base {
+                let bgra = render_gemini_shimmer_bgra(base, self.ai_anim_phase);
+                self.ai_shimmer_frame = Some(bgra_image_to_render_image(bgra));
+                self.ai_shimmer_last_tick = Some(now);
+            }
             if !self.ai_anim_pending {
                 self.ai_anim_pending = true;
                 cx.on_next_frame(window, |this, _, cx| {
@@ -2746,6 +2768,9 @@ impl AteljeApp {
         self.erase_busy = false;
         self.ai_progress = None;
         self.ai_started_at = None;
+        self.ai_frosted_base = None;
+        self.ai_shimmer_frame = None;
+        self.ai_shimmer_last_tick = None;
         if was_busy {
             self.set_toast("Cancelled", cx);
         } else {
@@ -2962,6 +2987,12 @@ impl AteljeApp {
         self.ai_active_label = label.clone();
         self.ai_started_at = Some(Instant::now());
         self.ai_anim_phase = 0.0;
+        let frosted = make_frosted_base(&input_img);
+        self.ai_shimmer_frame = Some(bgra_image_to_render_image(render_gemini_shimmer_bgra(
+            &frosted, 0.0,
+        )));
+        self.ai_frosted_base = Some(frosted);
+        self.ai_shimmer_last_tick = Some(Instant::now());
         self.ai_progress = Some(AiProgress {
             stage: kind.busy_label().into(),
             fraction: 0.04,
@@ -3040,6 +3071,12 @@ impl AteljeApp {
         self.ai_active_label = "Erase".into();
         self.ai_started_at = Some(Instant::now());
         self.ai_anim_phase = 0.0;
+        let frosted = make_frosted_base(&src);
+        self.ai_shimmer_frame = Some(bgra_image_to_render_image(render_gemini_shimmer_bgra(
+            &frosted, 0.0,
+        )));
+        self.ai_frosted_base = Some(frosted);
+        self.ai_shimmer_last_tick = Some(Instant::now());
         self.ai_progress = Some(AiProgress {
             stage: "Erasing selection…".into(),
             fraction: 0.04,

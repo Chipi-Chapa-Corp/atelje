@@ -1800,11 +1800,7 @@ fn ensure_warm_sd_server(
     drop(listener);
 
     on_progress(AiProgress {
-        stage: match key.backend {
-            ComputeBackend::Rocm => "Warming ROCm HIP engine…".into(),
-            ComputeBackend::Vulkan => "Warming Vulkan engine…".into(),
-            _ => "Warming AI engine…".into(),
-        },
+        stage: "Preparing engine…".into(),
         fraction: 0.08,
     });
 
@@ -3598,6 +3594,123 @@ fn fast_diffusion_inpaint(src: &RgbaImage, mask: &MaskData) -> RgbaImage {
         }
     }
     out
+}
+
+/// Builds a compact aspect-matched Gaussian-frosted base image (~192px) for the AI shimmer canvas.
+pub fn make_frosted_base(src: &RgbaImage) -> RgbaImage {
+    let sw = src.width().max(1);
+    let sh = src.height().max(1);
+    let scale = (192.0 / sw.max(sh) as f32).min(1.0);
+    let w = (sw as f32 * scale).round().clamp(48.0, 192.0) as usize;
+    let h = (sh as f32 * scale).round().clamp(48.0, 192.0) as usize;
+    let small = image::imageops::resize(src, w as u32, h as u32, image::imageops::FilterType::Triangle);
+    let raw = small.as_raw();
+    let n = w * h;
+    let mut cr = vec![0.0f32; n];
+    let mut cg = vec![0.0f32; n];
+    let mut cb = vec![0.0f32; n];
+    for i in 0..n {
+        cr[i] = raw[i * 4] as f32 / 255.0;
+        cg[i] = raw[i * 4 + 1] as f32 / 255.0;
+        cb[i] = raw[i * 4 + 2] as f32 / 255.0;
+    }
+    let rad = (w.max(h) / 36).clamp(3, 6);
+    for _ in 0..2 {
+        cr = box_blur_f32(&cr, w, h, rad);
+        cg = box_blur_f32(&cg, w, h, rad);
+        cb = box_blur_f32(&cb, w, h, rad);
+    }
+    let mut out = vec![255u8; n * 4];
+    for i in 0..n {
+        out[i * 4] = (cr[i].clamp(0.0, 1.0) * 255.0).round() as u8;
+        out[i * 4 + 1] = (cg[i].clamp(0.0, 1.0) * 255.0).round() as u8;
+        out[i * 4 + 2] = (cb[i].clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+    RgbaImage::from_raw(w as u32, h as u32, out).unwrap_or(small)
+}
+
+/// Renders one silky, zero-hard-edge Gemini-style iridescent frosted shimmer frame in BGRA (<0.5ms).
+pub fn render_gemini_shimmer_bgra(frosted: &RgbaImage, phase: f32) -> RgbaImage {
+    let w = frosted.width().max(1) as usize;
+    let h = frosted.height().max(1) as usize;
+    let src = frosted.as_raw();
+    let mut out = vec![255u8; w * h * 4];
+
+    // 4 huge ultra-soft Gaussian aurora lights (Gemini blue, violet, aqua, warm rose)
+    let lights: [(f32, f32, f32, [f32; 3]); 4] = [
+        (
+            0.28 + 0.26 * (phase * 0.72).sin(),
+            0.30 + 0.24 * (phase * 0.56).cos(),
+            0.22,
+            [0.36, 0.58, 0.98],
+        ),
+        (
+            0.72 + 0.24 * (phase * 0.62 + 1.4).cos(),
+            0.66 + 0.24 * (phase * 0.52 + 0.7).sin(),
+            0.24,
+            [0.64, 0.44, 0.96],
+        ),
+        (
+            0.52 + 0.30 * (phase * 0.48 + 2.5).sin(),
+            0.24 + 0.22 * (phase * 0.66 + 1.1).cos(),
+            0.20,
+            [0.34, 0.84, 0.90],
+        ),
+        (
+            0.34 + 0.28 * (phase * 0.54 + 3.6).cos(),
+            0.74 + 0.20 * (phase * 0.60 + 0.4).sin(),
+            0.22,
+            [0.88, 0.46, 0.68],
+        ),
+    ];
+
+    let sweep_pos = ((phase * 0.44) % 1.9) - 0.35;
+    let inv_sweep_w2 = 1.0 / (0.18 * 0.18);
+    let breathe = 0.88 + 0.12 * (phase * 1.9).sin();
+
+    out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+        let v = (y as f32 + 0.5) / h as f32;
+        let row_off = y * w * 4;
+        for x in 0..w {
+            let u = (x as f32 + 0.5) / w as f32;
+            let i = row_off + x * 4;
+            let br = (src[i] as f32 / 255.0) * 0.68;
+            let bg = (src[i + 1] as f32 / 255.0) * 0.68;
+            let bb = (src[i + 2] as f32 / 255.0) * 0.70;
+
+            let mut gr = 0.0f32;
+            let mut gg = 0.0f32;
+            let mut gb = 0.0f32;
+            for &(lx, ly, inv_s2, col) in &lights {
+                let dx = u - lx;
+                let dy = v - ly;
+                let g = (-(dx * dx + dy * dy) / inv_s2).exp() * 0.36 * breathe;
+                gr += col[0] * g;
+                gg += col[1] * g;
+                gb += col[2] * g;
+            }
+
+            let diag = u * 0.72 + v * 0.48 - sweep_pos;
+            let sheen = (-(diag * diag) * inv_sweep_w2).exp() * 0.24;
+            gr = (gr + sheen * 0.92).clamp(0.0, 0.88);
+            gg = (gg + sheen * 0.96).clamp(0.0, 0.88);
+            gb = (gb + sheen * 1.00).clamp(0.0, 0.92);
+
+            // Screen blend for dreamy luminous frosted glass look
+            let r = 1.0 - (1.0 - br) * (1.0 - gr);
+            let g = 1.0 - (1.0 - bg) * (1.0 - gg);
+            let b = 1.0 - (1.0 - bb) * (1.0 - gb);
+
+            // Direct BGRA output for zero-copy GPUI RenderImage
+            let o = x * 4;
+            row[o] = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
+            row[o + 1] = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
+            row[o + 2] = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
+            row[o + 3] = 255;
+        }
+    });
+
+    RgbaImage::from_raw(w as u32, h as u32, out).unwrap_or_else(|| frosted.clone())
 }
 
 /// Converts standard RGBA image to GPUI's BGRA pixel order in place.

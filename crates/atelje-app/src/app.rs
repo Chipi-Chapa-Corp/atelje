@@ -226,6 +226,7 @@ pub struct Toast {
 #[derive(Debug, Clone)]
 pub enum UndoAction {
     Decision { photo_idx: usize, prev: PhotoDecision },
+    Decisions(Vec<(usize, PhotoDecision)>),
     Recipe { photo_idx: usize, prev: Box<EditRecipe> },
 }
 
@@ -820,10 +821,7 @@ impl AteljeApp {
     }
 
     pub fn skim_stack_by(&mut self, stack_idx: usize, delta: isize, cx: &mut Context<Self>) {
-        let Some(stack) = self.stacks.get(stack_idx) else {
-            return;
-        };
-        let len = stack.len();
+        let len = self.active_stack_photos(stack_idx).len();
         if len <= 1 {
             return;
         }
@@ -1344,31 +1342,46 @@ impl AteljeApp {
         }
     }
 
-    pub fn filtered_stack_indices(&self) -> Vec<usize> {
+    pub fn active_stack_photos(&self, stack_idx: usize) -> Vec<usize> {
         self.stacks
-            .iter()
-            .enumerate()
-            .filter(|(_, stack)| match self.filter {
-                GalleryFilter::All => true,
-                GalleryFilter::Stacks => stack.is_burst(),
-                GalleryFilter::Issues => stack
-                    .photo_indices
+            .get(stack_idx)
+            .map(|s| {
+                s.photo_indices
                     .iter()
-                    .any(|&i| !self.photos[i].issues.is_empty()),
-                GalleryFilter::Kept => stack
-                    .photo_indices
-                    .iter()
-                    .any(|&i| self.photos[i].decision == PhotoDecision::Kept),
+                    .copied()
+                    .filter(|&i| self.photos[i].decision != PhotoDecision::Dropped)
+                    .collect()
             })
-            .map(|(i, _)| i)
+            .unwrap_or_default()
+    }
+
+    pub fn is_active_burst(&self, stack_idx: usize) -> bool {
+        self.active_stack_photos(stack_idx).len() > 1
+    }
+
+    pub fn filtered_stack_indices(&self) -> Vec<usize> {
+        (0..self.stacks.len())
+            .filter(|&s_idx| {
+                let active = self.active_stack_photos(s_idx);
+                if active.is_empty() {
+                    return false;
+                }
+                match self.filter {
+                    GalleryFilter::All => true,
+                    GalleryFilter::Stacks => active.len() > 1,
+                    GalleryFilter::Issues => active.iter().any(|&i| !self.photos[i].issues.is_empty()),
+                    GalleryFilter::Kept => active
+                        .iter()
+                        .any(|&i| self.photos[i].decision == PhotoDecision::Kept),
+                }
+            })
             .collect()
     }
 
     pub fn count_issues(&self) -> usize {
-        self.stacks
-            .iter()
-            .filter(|s| {
-                s.photo_indices
+        (0..self.stacks.len())
+            .filter(|&s_idx| {
+                self.active_stack_photos(s_idx)
                     .iter()
                     .any(|&i| !self.photos[i].issues.is_empty())
             })
@@ -1390,11 +1403,8 @@ impl AteljeApp {
     }
 
     pub fn ensure_stack_thumbs_loaded(&self, stack_idx: usize) {
-        let Some(stack) = self.stacks.get(stack_idx) else {
-            return;
-        };
-        let missing: Vec<(usize, PathBuf)> = stack
-            .photo_indices
+        let active = self.active_stack_photos(stack_idx);
+        let missing: Vec<(usize, PathBuf)> = active
             .iter()
             .filter(|idx| !self.thumbs.contains_key(idx))
             .filter_map(|&idx| self.photos.get(idx).map(|p| (idx, p.path.clone())))
@@ -1420,9 +1430,8 @@ impl AteljeApp {
     }
 
     pub fn first_burst_stack_idx(&self) -> usize {
-        self.stacks
-            .iter()
-            .position(|s| s.is_burst())
+        (0..self.stacks.len())
+            .find(|&i| self.is_active_burst(i))
             .unwrap_or(0)
     }
 
@@ -1431,10 +1440,14 @@ impl AteljeApp {
             return;
         }
         let s_idx = stack_idx.min(self.stacks.len() - 1);
-        let stack_len = self.stacks[s_idx].len();
-        if stack_len <= 1 {
-            let photo_idx = self.stacks[s_idx].best_idx;
-            self.open_darkroom(photo_idx, cx);
+        let active = self.active_stack_photos(s_idx);
+        if active.is_empty() {
+            self.view = ViewMode::Gallery;
+            cx.notify();
+            return;
+        }
+        if active.len() == 1 {
+            self.open_darkroom_with_return(active[0], ViewMode::Gallery, cx);
             return;
         }
 
@@ -1445,32 +1458,30 @@ impl AteljeApp {
         self.cull_zoom = 1.0;
         self.cull_pan = (0.0, 0.0);
         self.dragging_cull_pan = false;
-        self.cull_pane_count = if stack_len >= 3 { 3 } else { 2 };
-        self.cull_slots = self.stacks[s_idx]
-            .photo_indices
-            .iter()
-            .take(self.cull_pane_count)
-            .copied()
-            .collect();
+        self.cull_pane_count = if active.len() >= 3 { 3 } else { 2 };
+        self.cull_slots = active.iter().take(self.cull_pane_count).copied().collect();
         self.cull_focused_slot = 0;
-        self.cull_overlay = CullOverlayState::from_indices(&self.stacks[s_idx].photo_indices);
+        self.cull_overlay = CullOverlayState::from_indices(&active);
         self.view = ViewMode::Cull;
         self.ensure_cull_slots_hires();
         cx.notify();
     }
 
     pub fn set_cull_pane_count(&mut self, count: usize, cx: &mut Context<Self>) {
-        let Some(stack) = self.stacks.get(self.active_stack_idx) else {
+        let active = self.active_stack_photos(self.active_stack_idx);
+        if active.len() <= 1 {
+            self.sync_cull_after_decision(cx);
             return;
-        };
+        }
         self.cull_mode = CullMode::SideBySide;
-        let max_panes = stack.len().clamp(2, 3);
+        let max_panes = active.len().clamp(2, 3);
         let target = count.clamp(2, max_panes);
         self.cull_pane_count = target;
+        self.cull_slots.retain(|id| active.contains(id));
         while self.cull_slots.len() > target {
             self.cull_slots.pop();
         }
-        for &pid in &stack.photo_indices {
+        for &pid in &active {
             if self.cull_slots.len() >= target {
                 break;
             }
@@ -1484,12 +1495,18 @@ impl AteljeApp {
     }
 
     pub fn set_cull_overlay_mode(&mut self, cx: &mut Context<Self>) {
-        let Some(stack) = self.stacks.get(self.active_stack_idx) else {
+        let active = self.active_stack_photos(self.active_stack_idx);
+        if active.len() <= 1 {
+            self.sync_cull_after_decision(cx);
             return;
-        };
+        }
         self.cull_mode = CullMode::Overlay;
-        if self.cull_overlay.is_none() {
-            self.cull_overlay = CullOverlayState::from_indices(&stack.photo_indices);
+        let needs_reset = self.cull_overlay.as_ref().is_none_or(|o| {
+            !active.contains(&o.champ)
+                || o.challenger.is_some_and(|c| !active.contains(&c))
+        });
+        if needs_reset {
+            self.cull_overlay = CullOverlayState::from_indices(&active);
         }
         self.ensure_cull_slots_hires();
         cx.notify();
@@ -1506,8 +1523,9 @@ impl AteljeApp {
     }
 
     pub fn overlay_restart(&mut self, cx: &mut Context<Self>) {
-        if let Some(stack) = self.stacks.get(self.active_stack_idx) {
-            self.cull_overlay = CullOverlayState::from_indices(&stack.photo_indices);
+        let active = self.active_stack_photos(self.active_stack_idx);
+        if active.len() > 1 {
+            self.cull_overlay = CullOverlayState::from_indices(&active);
             self.ensure_cull_slots_hires();
             cx.notify();
         }
@@ -1517,10 +1535,9 @@ impl AteljeApp {
         let Some(winner) = self.cull_overlay.as_ref().map(|o| o.champ) else {
             return;
         };
-        let Some(stack) = self.stacks.get(self.active_stack_idx).cloned() else {
-            return;
-        };
-        for &pid in &stack.photo_indices {
+        let active = self.active_stack_photos(self.active_stack_idx);
+        let mut changes = Vec::new();
+        for &pid in &active {
             if let Some(p) = self.photos.get_mut(pid) {
                 let prev = p.decision;
                 let target = if pid == winner {
@@ -1530,11 +1547,14 @@ impl AteljeApp {
                 };
                 if prev != target {
                     p.decision = target;
-                    self.undo_stack.push(UndoAction::Decision { photo_idx: pid, prev });
+                    changes.push((pid, prev));
                 }
             }
         }
-        self.redo_stack.clear();
+        if !changes.is_empty() {
+            self.undo_stack.push(UndoAction::Decisions(changes));
+            self.redo_stack.clear();
+        }
         if let Some(folder) = &self.current_folder {
             let _ = save_album_state(folder, &self.photos);
         }
@@ -1546,11 +1566,10 @@ impl AteljeApp {
         let Some(winner) = self.cull_overlay.as_ref().map(|o| o.champ) else {
             return;
         };
-        let Some(stack) = self.stacks.get(self.active_stack_idx).cloned() else {
-            return;
-        };
+        let active = self.active_stack_photos(self.active_stack_idx);
         let mut dropped = 0usize;
-        for &pid in &stack.photo_indices {
+        let mut changes = Vec::new();
+        for &pid in &active {
             if let Some(p) = self.photos.get_mut(pid) {
                 let prev = p.decision;
                 let target = if pid == winner {
@@ -1561,15 +1580,18 @@ impl AteljeApp {
                 };
                 if prev != target {
                     p.decision = target;
-                    self.undo_stack.push(UndoAction::Decision { photo_idx: pid, prev });
+                    changes.push((pid, prev));
                 }
             }
         }
-        self.redo_stack.clear();
+        if !changes.is_empty() {
+            self.undo_stack.push(UndoAction::Decisions(changes));
+            self.redo_stack.clear();
+        }
         if let Some(folder) = &self.current_folder {
             let _ = save_album_state(folder, &self.photos);
         }
-        self.open_darkroom(winner, cx);
+        self.open_darkroom_with_return(winner, ViewMode::Gallery, cx);
         self.set_toast(format!("Kept winner, dropped {dropped} duplicates"), cx);
     }
 
@@ -1629,18 +1651,20 @@ impl AteljeApp {
         cx.notify();
     }
 
-    /// Computes the dynamic top-right Cull quick action label & target keep set based on actual decisions.
-    /// Returns `None` when every frame in the burst already has a decision.
+    /// Computes the dynamic top-right Cull quick action label & target keep set based on active frames.
+    /// Returns `None` when every active frame in the burst already has a decision.
     pub fn cull_quick_action(&self) -> Option<(String, Vec<usize>)> {
         let stack = self.stacks.get(self.active_stack_idx)?;
-        let kept: Vec<usize> = stack
-            .photo_indices
+        let active = self.active_stack_photos(self.active_stack_idx);
+        if active.len() <= 1 {
+            return None;
+        }
+        let kept: Vec<usize> = active
             .iter()
             .copied()
             .filter(|&id| self.photos[id].decision == PhotoDecision::Kept)
             .collect();
-        let undecided_n = stack
-            .photo_indices
+        let undecided_n = active
             .iter()
             .filter(|&&id| self.photos[id].decision == PhotoDecision::Undecided)
             .count();
@@ -1650,8 +1674,7 @@ impl AteljeApp {
         if !kept.is_empty() {
             let label = if kept.len() == 1 {
                 let id = kept[0];
-                let rank = stack
-                    .photo_indices
+                let rank = active
                     .iter()
                     .position(|&p| p == id)
                     .map(|p| p + 1)
@@ -1664,19 +1687,11 @@ impl AteljeApp {
             return Some((label, kept));
         }
 
-        // Pick focused frame if it isn't dropped, else first non-dropped frame
         let target = self
             .cull_focused_photo_idx()
-            .filter(|&id| self.photos[id].decision != PhotoDecision::Dropped)
-            .or_else(|| {
-                stack
-                    .photo_indices
-                    .iter()
-                    .copied()
-                    .find(|&id| self.photos[id].decision != PhotoDecision::Dropped)
-            })?;
-        let rank = stack
-            .photo_indices
+            .filter(|id| active.contains(id))
+            .or_else(|| active.first().copied())?;
+        let rank = active
             .iter()
             .position(|&p| p == target)
             .map(|p| p + 1)
@@ -1689,10 +1704,9 @@ impl AteljeApp {
         let Some((label, keep_ids)) = self.cull_quick_action() else {
             return;
         };
-        let Some(stack) = self.stacks.get(self.active_stack_idx).cloned() else {
-            return;
-        };
-        for &pid in &stack.photo_indices {
+        let active = self.active_stack_photos(self.active_stack_idx);
+        let mut changes = Vec::new();
+        for &pid in &active {
             if let Some(p) = self.photos.get_mut(pid) {
                 let prev = p.decision;
                 let target = if keep_ids.contains(&pid) {
@@ -1702,15 +1716,73 @@ impl AteljeApp {
                 };
                 if prev != target {
                     p.decision = target;
-                    self.undo_stack.push(UndoAction::Decision { photo_idx: pid, prev });
+                    changes.push((pid, prev));
                 }
             }
         }
-        self.redo_stack.clear();
+        if !changes.is_empty() {
+            self.undo_stack.push(UndoAction::Decisions(changes));
+            self.redo_stack.clear();
+        }
         if let Some(folder) = &self.current_folder {
             let _ = save_album_state(folder, &self.photos);
         }
+        self.sync_cull_after_decision(cx);
         self.set_toast(label, cx);
+    }
+
+    /// Keeps Cull slots free of dropped photos and immediately switches to single-photo Darkroom
+    /// when dropping leaves only one surviving photo in the burst.
+    fn sync_cull_after_decision(&mut self, cx: &mut Context<Self>) {
+        if self.view != ViewMode::Cull {
+            return;
+        }
+        let active = self.active_stack_photos(self.active_stack_idx);
+        if active.is_empty() {
+            let next_burst = (0..self.stacks.len()).find(|&i| self.is_active_burst(i));
+            if let Some(next_idx) = next_burst {
+                self.open_cull_at_stack(next_idx, cx);
+            } else {
+                self.view = ViewMode::Gallery;
+                cx.notify();
+            }
+            return;
+        }
+        if active.len() == 1 {
+            let survivor = active[0];
+            if self.photos[survivor].decision == PhotoDecision::Undecided {
+                self.photos[survivor].decision = PhotoDecision::Kept;
+                if let Some(folder) = &self.current_folder {
+                    let _ = save_album_state(folder, &self.photos);
+                }
+            }
+            self.open_darkroom_with_return(survivor, ViewMode::Gallery, cx);
+            return;
+        }
+        let target = self.cull_pane_count.clamp(2, 3).min(active.len());
+        self.cull_pane_count = target;
+        self.cull_slots.retain(|id| active.contains(id));
+        while self.cull_slots.len() > target {
+            self.cull_slots.pop();
+        }
+        for &pid in &active {
+            if self.cull_slots.len() >= target {
+                break;
+            }
+            if !self.cull_slots.contains(&pid) {
+                self.cull_slots.push(pid);
+            }
+        }
+        self.cull_focused_slot = self
+            .cull_focused_slot
+            .min(self.cull_slots.len().saturating_sub(1));
+        if self.cull_overlay.as_ref().is_some_and(|o| {
+            !active.contains(&o.champ) || o.challenger.is_some_and(|c| !active.contains(&c))
+        }) {
+            self.cull_overlay = CullOverlayState::from_indices(&active);
+        }
+        self.ensure_cull_slots_hires();
+        cx.notify();
     }
 
     fn ensure_cull_slots_hires(&mut self) {
@@ -1786,14 +1858,24 @@ impl AteljeApp {
     }
 
     pub fn open_darkroom(&mut self, photo_idx: usize, cx: &mut Context<Self>) {
+        let return_view = if self.view == ViewMode::Cull {
+            ViewMode::Cull
+        } else {
+            ViewMode::Gallery
+        };
+        self.open_darkroom_with_return(photo_idx, return_view, cx);
+    }
+
+    pub fn open_darkroom_with_return(
+        &mut self,
+        photo_idx: usize,
+        return_view: ViewMode,
+        cx: &mut Context<Self>,
+    ) {
         if photo_idx >= self.photos.len() {
             return;
         }
-        if self.view == ViewMode::Cull {
-            self.darkroom_return_view = ViewMode::Cull;
-        } else if self.view == ViewMode::Gallery {
-            self.darkroom_return_view = ViewMode::Gallery;
-        }
+        self.darkroom_return_view = return_view;
         if self.is_ai_busy() {
             self.cancel_active_ai(cx);
         }
@@ -2083,18 +2165,20 @@ impl AteljeApp {
         if let Some(folder) = &self.current_folder {
             let _ = save_album_state(folder, &self.photos);
         }
+        if self.view == ViewMode::Cull && self.photos[photo_idx].decision == PhotoDecision::Dropped {
+            self.sync_cull_after_decision(cx);
+            return;
+        }
         cx.notify();
     }
 
     pub fn step_cull_stack(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let burst_indices: Vec<usize> = self
-            .stacks
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.is_burst())
-            .map(|(i, _)| i)
+        let burst_indices: Vec<usize> = (0..self.stacks.len())
+            .filter(|&i| self.is_active_burst(i))
             .collect();
         if burst_indices.is_empty() {
+            self.view = ViewMode::Gallery;
+            cx.notify();
             return;
         }
         let cur_pos = burst_indices
@@ -2109,13 +2193,154 @@ impl AteljeApp {
         let Some(folder) = self.current_folder.clone() else {
             return;
         };
+        let dropped_count = self.count_dropped();
+        if dropped_count == 0 {
+            self.set_toast("No dropped photos to move", cx);
+            return;
+        }
+        if self.source_kind == SourceKind::GooglePhotos {
+            let dropped_keys: HashSet<String> = self
+                .photos
+                .iter()
+                .filter(|p| p.decision == PhotoDecision::Dropped)
+                .filter_map(|p| {
+                    p.path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(ToString::to_string)
+                })
+                .collect();
+            for p in self.photos.iter().filter(|p| p.decision == PhotoDecision::Dropped) {
+                let _ = std::fs::remove_file(&p.path);
+                if let Some(key) = p.path.file_stem().and_then(|s| s.to_str()) {
+                    let _ = std::fs::remove_file(folder.join("full").join(format!("{key}.jpg")));
+                    let _ = std::fs::remove_file(folder.join("orig").join(format!("{key}.jpg")));
+                }
+            }
+            if let Some(mut cache) = atelje_core::load_album_cache(&folder) {
+                cache.items.retain(|it| !dropped_keys.contains(&it.media_key));
+                atelje_core::save_album_cache(&folder, &cache);
+            }
+            let _ = save_album_state(&folder, &self.photos);
+            self.prune_dropped_photos_in_memory(cx);
+            self.set_toast(format!("Removed {dropped_count} dropped photos from album"), cx);
+            return;
+        }
         match apply_cull_to_trash(&folder, &self.photos) {
             Ok(0) => self.set_toast("No dropped photos to move", cx),
             Ok(n) => {
+                self.prune_dropped_photos_in_memory(cx);
+                let _ = save_album_state(&folder, &self.photos);
                 self.set_toast(format!("Moved {n} dropped photos to .atelje-trash"), cx);
-                self.load_folder(folder, self.source_kind, cx);
             }
             Err(e) => self.set_toast(format!("Apply cull failed: {e}"), cx),
+        }
+    }
+
+    fn prune_dropped_photos_in_memory(&mut self, cx: &mut Context<Self>) {
+        let mut old_to_new: Vec<Option<usize>> = vec![None; self.photos.len()];
+        let mut new_photos = Vec::with_capacity(self.photos.len());
+        for (old_idx, mut photo) in self.photos.drain(..).enumerate() {
+            if photo.decision == PhotoDecision::Dropped {
+                continue;
+            }
+            let new_idx = new_photos.len();
+            photo.id = new_idx;
+            old_to_new[old_idx] = Some(new_idx);
+            new_photos.push(photo);
+        }
+        self.photos = new_photos;
+
+        let mut stack_old_to_new: Vec<Option<usize>> = vec![None; self.stacks.len()];
+        let mut new_stacks = Vec::with_capacity(self.stacks.len());
+        for (old_s, stack) in self.stacks.drain(..).enumerate() {
+            let mapped: Vec<usize> = stack
+                .photo_indices
+                .into_iter()
+                .filter_map(|i| old_to_new.get(i).copied().flatten())
+                .collect();
+            if mapped.is_empty() {
+                continue;
+            }
+            let best_idx = old_to_new
+                .get(stack.best_idx)
+                .copied()
+                .flatten()
+                .unwrap_or(mapped[0]);
+            let new_s = new_stacks.len();
+            stack_old_to_new[old_s] = Some(new_s);
+            new_stacks.push(PhotoStack {
+                id: new_s,
+                photo_indices: mapped,
+                best_idx,
+            });
+        }
+        self.stacks = new_stacks;
+
+        let old_thumbs = std::mem::take(&mut self.thumbs);
+        for (old_i, im) in old_thumbs {
+            if let Some(new_i) = old_to_new.get(old_i).copied().flatten() {
+                self.thumbs.insert(new_i, im);
+            }
+        }
+        let old_order = std::mem::take(&mut self.thumbs_order);
+        for old_i in old_order {
+            if let Some(new_i) = old_to_new.get(old_i).copied().flatten() {
+                self.thumbs_order.push_back(new_i);
+            }
+        }
+        self.pending_thumb_decodes = self
+            .pending_thumb_decodes
+            .iter()
+            .filter_map(|&i| old_to_new.get(i).copied().flatten())
+            .collect();
+        let old_full = std::mem::take(&mut self.full_cache);
+        for (old_i, im) in old_full {
+            if let Some(new_i) = old_to_new.get(old_i).copied().flatten() {
+                self.full_cache.insert(new_i, im);
+            }
+        }
+        let old_cull_imgs = std::mem::take(&mut self.cull_full_imgs);
+        for (old_i, im) in old_cull_imgs {
+            if let Some(new_i) = old_to_new.get(old_i).copied().flatten() {
+                self.cull_full_imgs.insert(new_i, im);
+            }
+        }
+        self.cull_loading_ids = self
+            .cull_loading_ids
+            .iter()
+            .filter_map(|&i| old_to_new.get(i).copied().flatten())
+            .collect();
+        self.cull_slots = self
+            .cull_slots
+            .iter()
+            .filter_map(|&i| old_to_new.get(i).copied().flatten())
+            .collect();
+        self.skim_frame.clear();
+        self.hovered_stack = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+
+        self.active_stack_idx = stack_old_to_new
+            .get(self.active_stack_idx)
+            .copied()
+            .flatten()
+            .unwrap_or(0);
+        self.darkroom_photo_idx = self
+            .darkroom_photo_idx
+            .and_then(|i| old_to_new.get(i).copied().flatten());
+        self.cull_overlay = self
+            .stacks
+            .get(self.active_stack_idx)
+            .and_then(|s| CullOverlayState::from_indices(&s.photo_indices));
+
+        if self.view == ViewMode::Cull {
+            self.sync_cull_after_decision(cx);
+        } else if self.view == ViewMode::Darkroom && self.darkroom_photo_idx.is_none() {
+            self.view = ViewMode::Gallery;
+            cx.notify();
+        } else {
+            cx.notify();
         }
     }
 
@@ -2123,6 +2348,7 @@ impl AteljeApp {
         let Some(action) = self.undo_stack.pop() else {
             return;
         };
+        let mut restored_photo: Option<usize> = None;
         match action {
             UndoAction::Decision { photo_idx, prev } => {
                 if let Some(p) = self.photos.get_mut(photo_idx) {
@@ -2130,6 +2356,24 @@ impl AteljeApp {
                     p.decision = prev;
                     self.redo_stack
                         .push(UndoAction::Decision { photo_idx, prev: cur });
+                    restored_photo = Some(photo_idx);
+                }
+                if let Some(folder) = &self.current_folder {
+                    let _ = save_album_state(folder, &self.photos);
+                }
+            }
+            UndoAction::Decisions(items) => {
+                let mut redo_items = Vec::with_capacity(items.len());
+                for (photo_idx, prev) in items {
+                    if let Some(p) = self.photos.get_mut(photo_idx) {
+                        let cur = p.decision;
+                        p.decision = prev;
+                        redo_items.push((photo_idx, cur));
+                        restored_photo.get_or_insert(photo_idx);
+                    }
+                }
+                if !redo_items.is_empty() {
+                    self.redo_stack.push(UndoAction::Decisions(redo_items));
                 }
                 if let Some(folder) = &self.current_folder {
                     let _ = save_album_state(folder, &self.photos);
@@ -2147,6 +2391,18 @@ impl AteljeApp {
                 if let Some(folder) = &self.current_folder {
                     let _ = save_album_state(folder, &self.photos);
                 }
+            }
+        }
+        if let Some(pid) = restored_photo
+            && let Some(s_idx) = self.stacks.iter().position(|s| s.photo_indices.contains(&pid))
+        {
+            if self.view == ViewMode::Darkroom && self.is_active_burst(s_idx) {
+                self.open_cull_at_stack(s_idx, cx);
+                return;
+            }
+            if self.view == ViewMode::Cull && s_idx == self.active_stack_idx {
+                self.sync_cull_after_decision(cx);
+                return;
             }
         }
         cx.notify();
@@ -2156,6 +2412,7 @@ impl AteljeApp {
         let Some(action) = self.redo_stack.pop() else {
             return;
         };
+        let mut affected_decision = false;
         match action {
             UndoAction::Decision { photo_idx, prev } => {
                 if let Some(p) = self.photos.get_mut(photo_idx) {
@@ -2163,6 +2420,24 @@ impl AteljeApp {
                     p.decision = prev;
                     self.undo_stack
                         .push(UndoAction::Decision { photo_idx, prev: cur });
+                    affected_decision = true;
+                }
+                if let Some(folder) = &self.current_folder {
+                    let _ = save_album_state(folder, &self.photos);
+                }
+            }
+            UndoAction::Decisions(items) => {
+                let mut undo_items = Vec::with_capacity(items.len());
+                for (photo_idx, prev) in items {
+                    if let Some(p) = self.photos.get_mut(photo_idx) {
+                        let cur = p.decision;
+                        p.decision = prev;
+                        undo_items.push((photo_idx, cur));
+                        affected_decision = true;
+                    }
+                }
+                if !undo_items.is_empty() {
+                    self.undo_stack.push(UndoAction::Decisions(undo_items));
                 }
                 if let Some(folder) = &self.current_folder {
                     let _ = save_album_state(folder, &self.photos);
@@ -2181,6 +2456,10 @@ impl AteljeApp {
                     let _ = save_album_state(folder, &self.photos);
                 }
             }
+        }
+        if affected_decision && self.view == ViewMode::Cull {
+            self.sync_cull_after_decision(cx);
+            return;
         }
         cx.notify();
     }

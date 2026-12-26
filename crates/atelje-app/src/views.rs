@@ -335,19 +335,15 @@ impl AteljeApp {
                     .into_any_element()
             }
             ViewMode::Cull => {
-                let burst_count = self.stacks.iter().filter(|s| s.is_burst()).count().max(1);
-                let burst_pos = self
-                    .stacks
-                    .iter()
-                    .take(self.active_stack_idx + 1)
-                    .filter(|s| s.is_burst())
+                let burst_count = (0..self.stacks.len())
+                    .filter(|&i| self.is_active_burst(i))
                     .count()
                     .max(1);
-                let stack_len = self
-                    .stacks
-                    .get(self.active_stack_idx)
-                    .map(|s| s.len())
-                    .unwrap_or(0);
+                let burst_pos = (0..=self.active_stack_idx.min(self.stacks.len().saturating_sub(1)))
+                    .filter(|&i| self.is_active_burst(i))
+                    .count()
+                    .max(1);
+                let stack_len = self.active_stack_photos(self.active_stack_idx).len();
 
                 div()
                     .flex()
@@ -1223,8 +1219,12 @@ impl AteljeApp {
         let mut cur_y = 0.0f32;
 
         for &s_idx in &visible_stacks {
-            let stack = &self.stacks[s_idx];
-            let aspect = self.photos[stack.best_idx].aspect;
+            let lead_idx = self
+                .active_stack_photos(s_idx)
+                .first()
+                .copied()
+                .unwrap_or(self.stacks[s_idx].best_idx);
+            let aspect = self.photos[lead_idx].aspect;
             cur_row.push((s_idx, aspect));
             aspect_sum += aspect;
 
@@ -1287,7 +1287,12 @@ impl AteljeApp {
                 bot_spacer_h += row.height + gap;
             } else {
                 for &(s_idx, _) in &row.tiles {
-                    visible_photo_ids.push(self.stacks[s_idx].best_idx);
+                    let lead_idx = self
+                        .active_stack_photos(s_idx)
+                        .first()
+                        .copied()
+                        .unwrap_or(self.stacks[s_idx].best_idx);
+                    visible_photo_ids.push(lead_idx);
                 }
                 mounted_rows.push((r_idx, row.height, row.tiles));
             }
@@ -1413,33 +1418,26 @@ impl AteljeApp {
                             .h(px(row_h))
                             .w_full()
                             .children(tiles.into_iter().map(|(s_idx, aspect)| {
-                                let stack = &self.stacks[s_idx];
-                                let skim_pos = self.skim_frame.get(&s_idx).copied().unwrap_or(0);
-                                let shown_idx = stack
-                                    .photo_indices
+                                let active = self.active_stack_photos(s_idx);
+                                let stack_len = active.len().max(1);
+                                let skim_pos = self.skim_frame.get(&s_idx).copied().unwrap_or(0) % stack_len;
+                                let shown_idx = active
                                     .get(skim_pos)
                                     .copied()
-                                    .unwrap_or(stack.best_idx);
+                                    .unwrap_or(self.stacks[s_idx].best_idx);
                                 let is_hovered = self.hovered_stack == Some(s_idx);
-                                let has_issues = stack
-                                    .photo_indices
+                                let has_issues = active
                                     .iter()
                                     .any(|&i| !self.photos[i].issues.is_empty());
-                                let is_kept = stack
-                                    .photo_indices
+                                let is_kept = active
                                     .iter()
                                     .any(|&i| self.photos[i].decision == PhotoDecision::Kept);
-                                let all_dropped = stack
-                                    .photo_indices
-                                    .iter()
-                                    .all(|&i| self.photos[i].decision == PhotoDecision::Dropped);
                                 let tile_w = row_h * aspect;
                                 let thumb = self
                                     .thumbs
                                     .get(&shown_idx)
-                                    .or_else(|| self.thumbs.get(&stack.best_idx))
+                                    .or_else(|| active.first().and_then(|i| self.thumbs.get(i)))
                                     .cloned();
-                                let stack_len = stack.len();
 
                                 let mut card = div()
                                     .id(SharedString::from(format!("tile-{s_idx}")))
@@ -1454,7 +1452,6 @@ impl AteljeApp {
                                         t.surface_high()
                                     })
                                     .cursor_pointer()
-                                    .when(all_dropped, |el| el.opacity(0.32))
                                     // Pure hover tracking (no 2016 e-shop cursor skimming!)
                                     .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
                                         if this.hovered_stack != Some(s_idx) {
@@ -1668,10 +1665,17 @@ impl AteljeApp {
         let Some(stack) = self.stacks.get(self.active_stack_idx) else {
             return div().size_full().into_any_element();
         };
-        let slots = if self.cull_slots.is_empty() {
-            stack.photo_indices.iter().take(2).copied().collect::<Vec<_>>()
+        let active = self.active_stack_photos(self.active_stack_idx);
+        let slots: Vec<usize> = self
+            .cull_slots
+            .iter()
+            .copied()
+            .filter(|id| active.contains(id))
+            .collect();
+        let slots = if slots.is_empty() {
+            active.iter().take(2).copied().collect::<Vec<_>>()
         } else {
-            self.cull_slots.clone()
+            slots
         };
         let pane_count = slots.len().max(1);
         let strip_h = 84.0f32;
@@ -1702,8 +1706,7 @@ impl AteljeApp {
                         let photo = &self.photos[photo_idx];
                         let is_best = photo_idx == stack.best_idx;
                         let is_focused = slot_idx == self.cull_focused_slot;
-                        let frame_rank = stack
-                            .photo_indices
+                        let frame_rank = active
                             .iter()
                             .position(|&i| i == photo_idx)
                             .map(|p| p + 1)
@@ -2028,7 +2031,7 @@ impl AteljeApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(10.))
-                                    .children(stack.photo_indices.iter().enumerate().map(|(pos, &p_idx)| {
+                                    .children(active.iter().enumerate().map(|(pos, &p_idx)| {
                                         let p = &self.photos[p_idx];
                                         let shown_slot = slots.iter().position(|&id| id == p_idx);
                                         let focused = shown_slot == Some(self.cull_focused_slot);
@@ -2194,9 +2197,7 @@ impl AteljeApp {
         viewport_h: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let Some(stack) = self.stacks.get(self.active_stack_idx) else {
-            return div().size_full().into_any_element();
-        };
+        let active = self.active_stack_photos(self.active_stack_idx);
         let Some(ov) = self.cull_overlay.as_ref() else {
             return div().size_full().into_any_element();
         };
@@ -2204,8 +2205,7 @@ impl AteljeApp {
         let showing_b = ov.show_challenger && ov.challenger.is_some();
         let photo = &self.photos[visible_idx];
         let rank_of = |pid: usize| -> usize {
-            stack
-                .photo_indices
+            active
                 .iter()
                 .position(|&i| i == pid)
                 .map(|p| p + 1)
@@ -2216,7 +2216,7 @@ impl AteljeApp {
         let is_done = ov.is_done();
         let round_cur = ov.current_round();
         let round_tot = ov.total_rounds().max(1);
-        let loser_n = stack.photo_indices.len().saturating_sub(1);
+        let loser_n = active.len().saturating_sub(1);
 
         let strip_h = 84.0f32;
         let stage_w = (viewport_w - 28.0).max(320.0);
@@ -2624,7 +2624,7 @@ impl AteljeApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(10.))
-                                    .children(stack.photo_indices.iter().enumerate().map(|(pos, &p_idx)| {
+                                    .children(active.iter().enumerate().map(|(pos, &p_idx)| {
                                         let p = &self.photos[p_idx];
                                         let is_a = p_idx == ov.champ;
                                         let is_b = ov.challenger == Some(p_idx);

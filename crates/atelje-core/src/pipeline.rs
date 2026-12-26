@@ -280,6 +280,51 @@ impl MaskData {
         }
         out
     }
+
+    pub fn dilated(&self, radius_norm: f32) -> Self {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        if w == 0 || h == 0 || self.alpha.is_empty() {
+            return self.clone();
+        }
+        let r = ((w.max(h) as f32 * radius_norm).round() as usize).clamp(2, 32);
+        let eff: Vec<u8> = if self.inverted {
+            self.alpha.iter().map(|&a| 255 - a).collect()
+        } else {
+            self.alpha.clone()
+        };
+        let mut horiz = vec![0u8; w * h];
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let x0 = x.saturating_sub(r);
+                let x1 = (x + r).min(w - 1);
+                let mut m = 0u8;
+                for xx in x0..=x1 {
+                    m = m.max(eff[row + xx]);
+                }
+                horiz[row + x] = m;
+            }
+        }
+        let mut out = vec![0u8; w * h];
+        for y in 0..h {
+            let y0 = y.saturating_sub(r);
+            let y1 = (y + r).min(h - 1);
+            for x in 0..w {
+                let mut m = 0u8;
+                for yy in y0..=y1 {
+                    m = m.max(horiz[yy * w + x]);
+                }
+                out[y * w + x] = m;
+            }
+        }
+        Self {
+            width: self.width,
+            height: self.height,
+            alpha: out,
+            inverted: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1393,8 +1438,16 @@ fn ensure_warm_sd_server(
     });
 
     let is_qwen21 = key.ai_model == AiModelChoice::QwenImage21Turbo;
-    let needs_offload = key.vram_profile.offload_to_cpu()
-        || (is_qwen21 && !matches!(key.vram_profile, VramProfile::Pro | VramProfile::Monster));
+    let is_fibo2 = key.ai_model == AiModelChoice::Fibo2EditTurbo;
+    let is_convrot = key
+        .diffusion_model
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.contains("convrot"));
+    let needs_offload = !is_convrot
+        && (key.vram_profile.offload_to_cpu()
+            || (is_qwen21 && !matches!(key.vram_profile, VramProfile::Pro | VramProfile::Monster)));
+    let te_on_cpu = is_convrot && !matches!(key.vram_profile, VramProfile::Pro | VramProfile::Monster);
 
     let mut cmd = Command::new(&key.server_bin);
     configure_sd_env(&mut cmd, &key.server_bin, key.backend);
@@ -1411,6 +1464,7 @@ fn ensure_warm_sd_server(
         &key.llm.to_string_lossy(),
         "--attn-type",
         "flash",
+        "--vae-tiling",
         "--conditioning-cache-size",
         "32",
         "--weight-residency-ttl",
@@ -1422,7 +1476,13 @@ fn ensure_warm_sd_server(
     if is_qwen21 {
         cmd.args(["--model-args", "qwen_image_2_1_prefix_cache_type=q8_0"]);
     }
-    if key.vram_profile.eager_load() && !needs_offload {
+    if is_fibo2 && !is_convrot && !needs_offload && key.backend == ComputeBackend::Rocm {
+        cmd.args(["--linear-type", "dit=i8"]);
+    }
+    if te_on_cpu {
+        cmd.args(["--backend", "te=cpu"]);
+    }
+    if (key.vram_profile.eager_load() || is_convrot) && !needs_offload {
         cmd.arg("--eager-load");
     }
     if needs_offload {
@@ -2420,13 +2480,18 @@ pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<AiRunOutcome> {
     };
     let effective_model = if toolchain.has_model(ai_model) {
         ai_model
+    } else if toolchain.has_model(AiModelChoice::Fibo2EditTurbo) {
+        AiModelChoice::Fibo2EditTurbo
     } else if toolchain.has_model(AiModelChoice::Flux2Klein4B) {
         AiModelChoice::Flux2Klein4B
     } else {
         AiModelChoice::QwenImage21Turbo
     };
+    let is_fibo2 = effective_model == AiModelChoice::Fibo2EditTurbo;
     let is_qwen21 = effective_model == AiModelChoice::QwenImage21Turbo;
-    let tag = if is_qwen21 {
+    let tag = if is_fibo2 {
+        format!("fibo2_{tag_base}")
+    } else if is_qwen21 {
         format!("q21_{tag_base}")
     } else {
         tag_base.to_string()
@@ -2447,8 +2512,21 @@ pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<AiRunOutcome> {
     let resolved_backend = toolchain.resolve_backend(backend);
     let flux2 = toolchain
         .diffusion_model_for(effective_model, vram_profile, resolved_backend)
-        .ok_or_else(|| anyhow::anyhow!("AI diffusion GGUF not found"))?;
-    let (llm, llm_vision, vae) = if is_qwen21 {
+        .ok_or_else(|| anyhow::anyhow!("AI diffusion weights not found"))?;
+    let (llm, llm_vision, vae) = if is_fibo2 {
+        (
+            toolchain
+                .fibo2_llm_gguf
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Qwen3-VL-4B GGUF not found"))?,
+            toolchain.fibo2_mmproj_gguf.clone(),
+            toolchain
+                .fibo2_vae_path
+                .as_ref()
+                .or(toolchain.flux2_vae_path.as_ref())
+                .ok_or_else(|| anyhow::anyhow!("Fibo 2.0 / FLUX.2 VAE not found"))?,
+        )
+    } else if is_qwen21 {
         (
             toolchain
                 .qwen21_llm_gguf
@@ -2577,9 +2655,14 @@ pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<AiRunOutcome> {
             "42",
             "--attn-type",
             "flash",
+            "--vae-tiling",
             "-o",
             &raw_out.to_string_lossy(),
         ]);
+        let is_convrot = flux2
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.contains("convrot"));
         if let Some(vis) = &llm_vision {
             cmd.args(["--llm_vision", &vis.to_string_lossy()]);
         }
@@ -2591,8 +2674,11 @@ pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<AiRunOutcome> {
                 "qwen_image_2_1_prefix_cache_type=q8_0",
             ]);
         }
-        if vram_profile.offload_to_cpu()
-            || (is_qwen21 && !matches!(vram_profile, VramProfile::Pro | VramProfile::Monster))
+        if is_convrot && !matches!(vram_profile, VramProfile::Pro | VramProfile::Monster) {
+            cmd.args(["--backend", "te=cpu"]);
+        } else if !is_convrot
+            && (vram_profile.offload_to_cpu()
+                || (is_qwen21 && !matches!(vram_profile, VramProfile::Pro | VramProfile::Monster)))
         {
             cmd.arg("--offload-to-cpu");
         }
@@ -2692,6 +2778,26 @@ pub struct EraseRequest<'a> {
     pub on_progress: &'a (dyn Fn(AiProgress) + Send + Sync),
 }
 
+fn paint_magenta_mask(src: &RgbaImage, mask: &MaskData) -> RgbaImage {
+    let w = src.width() as usize;
+    let h = src.height() as usize;
+    let mut out = src.as_raw().clone();
+    out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+        let v = (y as f32 + 0.5) / h.max(1) as f32;
+        for x in 0..w {
+            let u = (x as f32 + 0.5) / w.max(1) as f32;
+            if mask.sample(u, v) > 0.35 {
+                let o = x * 4;
+                row[o] = 255;
+                row[o + 1] = 0;
+                row[o + 2] = 255;
+                row[o + 3] = 255;
+            }
+        }
+    });
+    RgbaImage::from_raw(src.width(), src.height(), out).unwrap_or_else(|| src.clone())
+}
+
 pub fn erase_masked_object(req: EraseRequest<'_>) -> Result<AiRunOutcome> {
     let EraseRequest {
         src_path,
@@ -2706,9 +2812,15 @@ pub fn erase_masked_object(req: EraseRequest<'_>) -> Result<AiRunOutcome> {
         cancel,
         on_progress,
     } = req;
-    let use_qwen21_erase = ai_model == AiModelChoice::QwenImage21Turbo
+    let use_fibo2_erase = (ai_model == AiModelChoice::Fibo2EditTurbo
+        || !toolchain.has_model(ai_model))
+        && toolchain.has_model(AiModelChoice::Fibo2EditTurbo);
+    let use_qwen21_erase = !use_fibo2_erase
+        && ai_model == AiModelChoice::QwenImage21Turbo
         && toolchain.has_model(AiModelChoice::QwenImage21Turbo);
-    let cache_tag = if use_qwen21_erase {
+    let cache_tag = if use_fibo2_erase {
+        "fibo2_erase"
+    } else if use_qwen21_erase {
         "q21_erase"
     } else {
         "erase"
@@ -2722,6 +2834,48 @@ pub fn erase_masked_object(req: EraseRequest<'_>) -> Result<AiRunOutcome> {
     }
     if let Some(parent) = cache_path.parent() {
         std::fs::create_dir_all(parent)?;
+    }
+
+    if use_fibo2_erase {
+        let dilated = mask.dilated(0.016);
+        let painted = paint_magenta_mask(src_img, &dilated);
+        let erase_prompt = "Remove everything covered by the solid bright magenta mask cleanly and reconstruct the natural background seamlessly, matching surrounding textures, geometry, and lighting. Keep all unmasked areas completely identical.";
+        if let Ok(outcome) = run_flux2_ai_edit(AiEditRequest {
+            src_path,
+            src_img: &painted,
+            kind: AiEditKind::CustomPrompt,
+            custom_prompt: Some(erase_prompt),
+            mask: Some(&dilated),
+            toolchain,
+            vram_profile,
+            backend,
+            ai_model: AiModelChoice::Fibo2EditTurbo,
+            warm_ai_server,
+            out_dir,
+            cancel,
+            on_progress,
+        }) {
+            match outcome {
+                AiRunOutcome::Cancelled => return Ok(AiRunOutcome::Cancelled),
+                AiRunOutcome::Completed { path, from_cache } => {
+                    let edited = image::open(&path)?.to_rgba8();
+                    let aligned = align_oklab_to_mask_border(
+                        src_img,
+                        &edited,
+                        &dilated,
+                        None,
+                        src_img.width(),
+                        src_img.height(),
+                    );
+                    let final_img = composite_through_mask(src_img, &aligned, &dilated);
+                    final_img.save(&cache_path)?;
+                    return Ok(AiRunOutcome::Completed {
+                        path: cache_path,
+                        from_cache,
+                    });
+                }
+            }
+        }
     }
 
     if use_qwen21_erase {
@@ -3373,5 +3527,29 @@ mod tests {
         assert!((p[0] as i32 - 160).abs() <= 4, "R drift: {}", p[0]);
         assert!((p[1] as i32 - 140).abs() <= 4, "G drift: {}", p[1]);
         assert!((p[2] as i32 - 110).abs() <= 4, "B drift: {}", p[2]);
+    }
+
+    #[test]
+    fn dilated_mask_expands_silhouette_and_paints_magenta() {
+        let mut mask = MaskData {
+            width: 100,
+            height: 100,
+            alpha: vec![0; 10_000],
+            inverted: false,
+        };
+        for y in 45..55 {
+            for x in 45..55 {
+                mask.alpha[y * 100 + x] = 255;
+            }
+        }
+        let dil = mask.dilated(0.04);
+        assert_eq!(dil.alpha[42 * 100 + 50], 255);
+        assert_eq!(dil.alpha[57 * 100 + 50], 255);
+        assert_eq!(dil.alpha[10 * 100 + 10], 0);
+
+        let src = RgbaImage::from_pixel(100, 100, Rgba([40, 80, 120, 255]));
+        let painted = paint_magenta_mask(&src, &dil);
+        assert_eq!(painted.get_pixel(50, 42).0, [255, 0, 255, 255]);
+        assert_eq!(painted.get_pixel(10, 10).0, [40, 80, 120, 255]);
     }
 }

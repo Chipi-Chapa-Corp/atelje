@@ -832,12 +832,28 @@ impl AteljeApp {
                     folder,
                     display_name,
                     source_kind,
-                    photos,
+                    mut photos,
                     stacks,
                     thumbs,
                     loaded,
                     total,
                 } => {
+                    // Preserve any in-flight user Keep/Drop decisions and recipe edits by stable path
+                    let prev_state: HashMap<PathBuf, (PhotoDecision, EditRecipe)> = self
+                        .photos
+                        .iter()
+                        .map(|p| (p.path.clone(), (p.decision, p.recipe.clone())))
+                        .collect();
+                    for p in &mut photos {
+                        if let Some((dec, rec)) = prev_state.get(&p.path) {
+                            if *dec != PhotoDecision::Undecided {
+                                p.decision = *dec;
+                            }
+                            if !rec.is_identity() {
+                                p.recipe = rec.clone();
+                            }
+                        }
+                    }
                     self.current_folder = Some(folder);
                     self.source_kind = source_kind;
                     self.album_name = display_name;
@@ -2323,9 +2339,15 @@ impl AteljeApp {
             AiEditKind::AiDenoise => "aidenoise",
             AiEditKind::CustomPrompt => "prompt",
         };
-        let is_qwen21 = self.config.ai_model == AiModelChoice::QwenImage21Turbo
+        let is_fibo2 = (self.config.ai_model == AiModelChoice::Fibo2EditTurbo
+            || !self.config.ai.has_model(self.config.ai_model))
+            && self.config.ai.has_model(AiModelChoice::Fibo2EditTurbo);
+        let is_qwen21 = !is_fibo2
+            && self.config.ai_model == AiModelChoice::QwenImage21Turbo
             && self.config.ai.has_model(AiModelChoice::QwenImage21Turbo);
-        let tag = if is_qwen21 {
+        let tag = if is_fibo2 {
+            format!("fibo2_{tag_base}")
+        } else if is_qwen21 {
             format!("q21_{tag_base}")
         } else {
             tag_base.to_string()

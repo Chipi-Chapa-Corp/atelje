@@ -2098,7 +2098,9 @@ impl AteljeApp {
             return div().size_full().into_any_element();
         };
         if self.split_compare {
-            return self.render_split_compare(t, cx).into_any_element();
+            return self
+                .render_split_compare(t, viewport_w, cx)
+                .into_any_element();
         }
 
         if self.darkroom_tab == DarkroomTab::DoubleExposure {
@@ -4383,10 +4385,16 @@ impl AteljeApp {
             )
     }
 
-    fn render_split_compare(&self, t: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_split_compare(
+        &self,
+        t: Theme,
+        viewport_w: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let before = self.darkroom_original.clone();
         let after = self.darkroom_edited.clone().or_else(|| before.clone());
         let pos = self.split_pos.clamp(0.05, 0.95);
+        let stage_w = (viewport_w - 28.0).max(200.0);
 
         div()
             .size_full()
@@ -4420,7 +4428,7 @@ impl AteljeApp {
                         }
                     }))
                     .when_some(after, |el, im| {
-                        el.child(img(im).size_full().object_fit(ObjectFit::Cover))
+                        el.child(img(im).size_full().object_fit(ObjectFit::Contain))
                     })
                     .when_some(before, |el, im| {
                         el.child(
@@ -4431,7 +4439,12 @@ impl AteljeApp {
                                 .left_0()
                                 .w(relative(pos))
                                 .overflow_hidden()
-                                .child(img(im).size_full().object_fit(ObjectFit::Cover)),
+                                .child(
+                                    div()
+                                        .w(px(stage_w))
+                                        .h_full()
+                                        .child(img(im).size_full().object_fit(ObjectFit::Contain)),
+                                ),
                         )
                     })
                     .child(

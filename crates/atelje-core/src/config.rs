@@ -143,6 +143,7 @@ impl ComputeBackend {
 #[serde(rename_all = "snake_case")]
 pub enum AiModelChoice {
     #[default]
+    Fibo2EditTurbo,
     Flux2Klein4B,
     Flux2Klein9B,
     QwenImage21Turbo,
@@ -150,13 +151,14 @@ pub enum AiModelChoice {
 
 impl AiModelChoice {
     pub const ALL: [Self; 3] = [
+        Self::Fibo2EditTurbo,
         Self::Flux2Klein4B,
-        Self::Flux2Klein9B,
         Self::QwenImage21Turbo,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Fibo2EditTurbo => "Fibo 2.0",
             Self::Flux2Klein4B => "FLUX.2 4B",
             Self::Flux2Klein9B => "FLUX.2 9B",
             Self::QwenImage21Turbo => "Qwen 2.1",
@@ -165,7 +167,7 @@ impl AiModelChoice {
 
     pub fn default_steps(self) -> u32 {
         match self {
-            Self::Flux2Klein4B | Self::Flux2Klein9B => 4,
+            Self::Fibo2EditTurbo | Self::Flux2Klein4B | Self::Flux2Klein9B => 4,
             Self::QwenImage21Turbo => 8,
         }
     }
@@ -319,6 +321,14 @@ pub struct AiToolchain {
     pub flux_t5xxl_path: Option<PathBuf>,
     pub removal_lora_path: Option<PathBuf>,
     #[serde(default)]
+    pub fibo2_edit_path: Option<PathBuf>,
+    #[serde(default)]
+    pub fibo2_llm_gguf: Option<PathBuf>,
+    #[serde(default)]
+    pub fibo2_mmproj_gguf: Option<PathBuf>,
+    #[serde(default)]
+    pub fibo2_vae_path: Option<PathBuf>,
+    #[serde(default)]
     pub flux2_klein_gguf: Option<PathBuf>,
     #[serde(default)]
     pub flux2_klein_q4_gguf: Option<PathBuf>,
@@ -384,6 +394,56 @@ impl AiToolchain {
                 let p = root.join("models/flux2/flux2_ae.safetensors");
                 if p.exists() {
                     tool.flux2_vae_path = Some(p);
+                }
+            }
+            let f2 = root.join("models/fibo2");
+            if f2.is_dir() {
+                if tool.fibo2_edit_path.is_none() {
+                    for name in [
+                        "fibo2_edit_turbo_int8_convrot.safetensors",
+                        "fibo2_edit_turbo-Q4_K_M.gguf",
+                        "fibo2_edit_turbo-Q5_K_M.gguf",
+                        "fibo2_edit_turbo-Q8_0.gguf",
+                    ] {
+                        let p = f2.join(name);
+                        if p.exists() {
+                            tool.fibo2_edit_path = Some(p);
+                            break;
+                        }
+                    }
+                }
+                if tool.fibo2_llm_gguf.is_none() {
+                    for name in [
+                        "Qwen3VL-4B-Instruct-Q4_K_M.gguf",
+                        "Qwen3VL-4B-Instruct-Q8_0.gguf",
+                    ] {
+                        let p = f2.join(name);
+                        if p.exists() {
+                            tool.fibo2_llm_gguf = Some(p);
+                            break;
+                        }
+                    }
+                }
+                if tool.fibo2_mmproj_gguf.is_none() {
+                    for name in [
+                        "mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf",
+                        "mmproj-Qwen3VL-4B-Instruct-F16.gguf",
+                    ] {
+                        let p = f2.join(name);
+                        if p.exists() {
+                            tool.fibo2_mmproj_gguf = Some(p);
+                            break;
+                        }
+                    }
+                }
+                if tool.fibo2_vae_path.is_none() {
+                    for name in ["flux2_ae.safetensors", "flux2-vae.safetensors"] {
+                        let p = f2.join(name);
+                        if p.exists() {
+                            tool.fibo2_vae_path = Some(p);
+                            break;
+                        }
+                    }
                 }
             }
             let q21 = root.join("models/qwen21");
@@ -486,9 +546,24 @@ impl AiToolchain {
                 tool.flux2_llm_gguf = find_file_with_suffix(&hf, "Qwen3-4B-Q4_K_M.gguf")
                     .or_else(|| find_file_with_suffix(&hf, "Qwen3-4B-Q8_0.gguf"));
             }
+            if tool.fibo2_llm_gguf.is_none() {
+                tool.fibo2_llm_gguf = find_file_with_suffix(&hf, "Qwen3VL-4B-Instruct-Q4_K_M.gguf")
+                    .or_else(|| find_file_with_suffix(&hf, "Qwen3VL-4B-Instruct-Q8_0.gguf"));
+            }
+            if tool.fibo2_mmproj_gguf.is_none() {
+                tool.fibo2_mmproj_gguf =
+                    find_file_with_suffix(&hf, "mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf")
+                        .or_else(|| find_file_with_suffix(&hf, "mmproj-Qwen3VL-4B-Instruct-F16.gguf"));
+            }
+            if tool.fibo2_vae_path.is_none() {
+                tool.fibo2_vae_path = tool.flux2_vae_path.clone();
+            }
             if tool.flux2_vae_path.is_none() {
                 let bfl = hf.join("models--black-forest-labs--FLUX.2-klein-4B/snapshots");
                 tool.flux2_vae_path = find_nested_file(&bfl, "vae", "diffusion_pytorch_model.safetensors");
+                if tool.fibo2_vae_path.is_none() {
+                    tool.fibo2_vae_path = tool.flux2_vae_path.clone();
+                }
             }
         }
         tool
@@ -546,6 +621,12 @@ impl AiToolchain {
 
     pub fn has_model(&self, model: AiModelChoice) -> bool {
         match model {
+            AiModelChoice::Fibo2EditTurbo => {
+                self.fibo2_edit_path.is_some()
+                    && self.fibo2_llm_gguf.is_some()
+                    && self.fibo2_mmproj_gguf.is_some()
+                    && self.fibo2_vae_path.as_ref().or(self.flux2_vae_path.as_ref()).is_some()
+            }
             AiModelChoice::Flux2Klein4B => {
                 (self.flux2_klein_gguf.is_some() || self.flux2_klein_q4_gguf.is_some())
                     && self.flux2_llm_gguf.is_some()
@@ -572,6 +653,10 @@ impl AiToolchain {
         backend: ComputeBackend,
     ) -> Option<&PathBuf> {
         match model {
+            AiModelChoice::Fibo2EditTurbo => self
+                .fibo2_edit_path
+                .as_ref()
+                .or(self.flux2_klein_gguf.as_ref()),
             AiModelChoice::Flux2Klein9B => self
                 .flux2_klein_9b_gguf
                 .as_ref()
@@ -606,7 +691,8 @@ impl AiToolchain {
 
     pub fn has_flux2_edit(&self) -> bool {
         (self.sd_cli_path.is_some() || self.sd_rocm_dir.is_some())
-            && (self.has_model(AiModelChoice::Flux2Klein4B)
+            && (self.has_model(AiModelChoice::Fibo2EditTurbo)
+                || self.has_model(AiModelChoice::Flux2Klein4B)
                 || self.has_model(AiModelChoice::QwenImage21Turbo))
     }
 }
@@ -727,12 +813,14 @@ impl Default for Config {
         let gpu = GpuInfo::detect();
         let ai = AiToolchain::discover();
         let vram_profile = VramProfile::recommended_for_vram(gpu.vram_gb);
-        let ai_model = if ai.has_model(AiModelChoice::Flux2Klein4B) {
+        let ai_model = if ai.has_model(AiModelChoice::Fibo2EditTurbo) {
+            AiModelChoice::Fibo2EditTurbo
+        } else if ai.has_model(AiModelChoice::Flux2Klein4B) {
             AiModelChoice::Flux2Klein4B
         } else if ai.has_model(AiModelChoice::QwenImage21Turbo) {
             AiModelChoice::QwenImage21Turbo
         } else {
-            AiModelChoice::Flux2Klein4B
+            AiModelChoice::Fibo2EditTurbo
         };
         Self {
             vram_profile,
@@ -781,8 +869,14 @@ impl Config {
                     .flux2_vae_path
                     .as_ref()
                     .is_some_and(|p| !p.exists())
+                    || cfg
+                        .ai
+                        .fibo2_edit_path
+                        .as_ref()
+                        .is_some_and(|p| !p.exists())
                     || cfg.ai.sd_rocm_dir.as_ref().is_some_and(|p| !p.exists());
                 if stale_paths
+                    || cfg.ai.fibo2_edit_path.is_none()
                     || cfg.ai.sd_cli_path.is_none()
                     || cfg.ai.sd_server_path.is_none()
                     || cfg.ai.sd_rocm_dir.is_none()
@@ -793,7 +887,14 @@ impl Config {
                     || cfg.ai.flux_clip_l_path.is_none()
                     || cfg.ai.flux_t5xxl_path.is_none()
                 {
+                    let had_fibo = cfg.ai.has_model(AiModelChoice::Fibo2EditTurbo);
                     cfg.ai = AiToolchain::discover();
+                    if !had_fibo && cfg.ai.has_model(AiModelChoice::Fibo2EditTurbo) {
+                        cfg.ai_model = AiModelChoice::Fibo2EditTurbo;
+                    }
+                }
+                if !cfg.ai.has_model(cfg.ai_model) && cfg.ai.has_model(AiModelChoice::Fibo2EditTurbo) {
+                    cfg.ai_model = AiModelChoice::Fibo2EditTurbo;
                 }
                 return Ok(cfg);
             }

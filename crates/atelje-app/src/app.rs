@@ -1523,6 +1523,7 @@ impl AteljeApp {
         if let Some(folder) = &self.current_folder {
             let _ = save_album_state(folder, &self.photos);
         }
+        self.open_darkroom(winner, cx);
         self.set_toast("Marked winner as best", cx);
     }
 
@@ -1553,6 +1554,7 @@ impl AteljeApp {
         if let Some(folder) = &self.current_folder {
             let _ = save_album_state(folder, &self.photos);
         }
+        self.open_darkroom(winner, cx);
         self.set_toast(format!("Kept winner, dropped {dropped} duplicates"), cx);
     }
 

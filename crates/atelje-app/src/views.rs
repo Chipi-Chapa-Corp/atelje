@@ -5213,21 +5213,6 @@ impl AteljeApp {
                     .map(|alb| (dev.serial.clone(), dev.model.clone(), alb.clone()))
             })
             .collect();
-        let recent_rows: Vec<(usize, String, std::path::PathBuf)> = self
-            .config
-            .recent_folders
-            .iter()
-            .take(4)
-            .enumerate()
-            .map(|(i, folder)| {
-                let name = folder
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Folder")
-                    .to_string();
-                (i, name, folder.clone())
-            })
-            .collect();
         let gphotos_albums = self.gphotos_albums.clone();
         let gphotos_connected = self.gphotos_client.is_some();
         let gphotos_connecting = self.gphotos_connecting;
@@ -5528,48 +5513,7 @@ impl AteljeApp {
                                         .when(single, |row| row.child(div().flex_1().min_w_0()))
                                 }))
                             }),
-                    )
-                    .when(!recent_rows.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(7.))
-                                .pt(px(2.))
-                                .children(recent_rows.into_iter().map(|(i, name, folder)| {
-                                    div()
-                                        .id(SharedString::from(format!("recent-{i}")))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.load_folder(
-                                                folder.clone(),
-                                                SourceKind::LocalFolder,
-                                                cx,
-                                            );
-                                        }))
-                                        .cursor_pointer()
-                                        .h(px(36.))
-                                        .px(px(13.))
-                                        .rounded_full()
-                                        .bg(t.surface_container())
-                                        .hover(|s| s.bg(t.surface_high()))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(7.))
-                                        .child(icon(
-                                            "icons/folder.svg",
-                                            px(14.),
-                                            t.on_surface_variant(),
-                                        ))
-                                        .child(
-                                            div()
-                                                .text_size(px(13.))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(t.on_surface_variant())
-                                                .child(name),
-                                        )
-                                })),
-                        )
-                    }),
+                    ),
             )
     }
 

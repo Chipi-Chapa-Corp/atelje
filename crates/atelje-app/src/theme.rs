@@ -89,10 +89,6 @@ impl Theme {
         hex(self.scheme.on_primary_container)
     }
 
-    pub fn secondary_container(&self) -> Rgba {
-        hex(self.scheme.secondary_container)
-    }
-
     pub fn tertiary(&self) -> Rgba {
         hex(self.scheme.tertiary)
     }

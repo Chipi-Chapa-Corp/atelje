@@ -100,14 +100,107 @@ pub enum FaderKind {
     ColorTolerance,
     DoubleOpacity,
     Rotation,
-    AiStrength,
+    AiLayerStrength(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MaskBrushMode {
-    ClickSegment,
-    PaintAdd,
-    PaintSubtract,
+pub enum SelectionMode {
+    Add,
+    Subtract,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CullMode {
+    SideBySide,
+    Overlay,
+}
+
+#[derive(Debug, Clone)]
+pub struct CullOverlaySnapshot {
+    pub champ: usize,
+    pub challenger: Option<usize>,
+    pub queue: VecDeque<usize>,
+    pub losers: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CullOverlayState {
+    pub champ: usize,
+    pub challenger: Option<usize>,
+    pub queue: VecDeque<usize>,
+    pub losers: Vec<usize>,
+    pub show_challenger: bool,
+    pub history: Vec<CullOverlaySnapshot>,
+}
+
+impl CullOverlayState {
+    pub fn from_indices(indices: &[usize]) -> Option<Self> {
+        let &first = indices.first()?;
+        let challenger = indices.get(1).copied();
+        let queue = indices.iter().skip(2).copied().collect();
+        Some(Self {
+            champ: first,
+            challenger,
+            queue,
+            losers: Vec::new(),
+            show_challenger: false,
+            history: Vec::new(),
+        })
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.challenger.is_none()
+    }
+
+    pub fn visible_photo(&self) -> usize {
+        if self.show_challenger
+            && let Some(b) = self.challenger
+        {
+            return b;
+        }
+        self.champ
+    }
+
+    pub fn total_rounds(&self) -> usize {
+        self.losers.len() + self.queue.len() + usize::from(self.challenger.is_some())
+    }
+
+    pub fn current_round(&self) -> usize {
+        (self.losers.len() + 1).min(self.total_rounds().max(1))
+    }
+
+    pub fn pick(&mut self, pick_challenger: bool) -> bool {
+        let Some(chall) = self.challenger else {
+            return false;
+        };
+        self.history.push(CullOverlaySnapshot {
+            champ: self.champ,
+            challenger: self.challenger,
+            queue: self.queue.clone(),
+            losers: self.losers.clone(),
+        });
+        if pick_challenger {
+            self.losers.push(self.champ);
+            self.champ = chall;
+        } else {
+            self.losers.push(chall);
+        }
+        self.challenger = self.queue.pop_front();
+        self.show_challenger = false;
+        true
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(snap) = self.history.pop() else {
+            return false;
+        };
+        self.champ = snap.champ;
+        self.challenger = snap.challenger;
+        self.queue = snap.queue;
+        self.losers = snap.losers;
+        self.show_challenger = false;
+        true
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -265,6 +358,8 @@ pub struct AteljeApp {
 
     // Equal-size synchronized Burst Compare state
     pub active_stack_idx: usize,
+    pub cull_mode: CullMode,
+    pub cull_overlay: Option<CullOverlayState>,
     pub cull_pane_count: usize,
     pub cull_slots: Vec<usize>,
     pub cull_focused_slot: usize,
@@ -279,7 +374,9 @@ pub struct AteljeApp {
 
     // Darkroom state
     pub darkroom_photo_idx: Option<usize>,
+    pub darkroom_return_view: ViewMode,
     pub darkroom_tab: DarkroomTab,
+    pub darkroom_hold_original: bool,
     pub darkroom_thumb_fallback: Option<Arc<RenderImage>>,
     pub darkroom_original: Option<Arc<RenderImage>>,
     pub darkroom_edited: Option<Arc<RenderImage>>,
@@ -292,7 +389,9 @@ pub struct AteljeApp {
     pub darkroom_generation: u64,
     pub mask_silhouette: Option<Arc<RenderImage>>,
     pub mask_tool_active: bool,
-    pub mask_brush_mode: MaskBrushMode,
+    pub selection_mode: SelectionMode,
+    pub selection_dragging: bool,
+    pub selection_stroke: Vec<(f32, f32)>,
     pub show_mask_overlay: bool,
     pub color_pick_cursor: Option<(f32, f32)>,
     pub darkroom_zoom: f32,
@@ -309,10 +408,13 @@ pub struct AteljeApp {
     pub ai_cancel: Option<AiCancelToken>,
     pub ai_progress: Option<AiProgress>,
     pub ai_active_label: String,
+    pub ai_started_at: Option<Instant>,
+    pub ai_anim_phase: f32,
+    ai_anim_pending: bool,
     pub ai_prompt_text: String,
     pub ai_prompt_focused: bool,
     pub ai_layer_cache: HashMap<PathBuf, Arc<RgbaImage>>,
-    pub ai_layer_fast: Option<(PathBuf, Arc<RgbaImage>)>,
+    pub ai_layer_fast_cache: HashMap<PathBuf, Arc<RgbaImage>>,
     pub save_menu_open: bool,
     pub save_busy: bool,
     pub saved_recipes: HashMap<usize, EditRecipe>,
@@ -422,6 +524,8 @@ impl AteljeApp {
             hovered_stack: None,
             skim_frame: HashMap::new(),
             active_stack_idx: 0,
+            cull_mode: CullMode::SideBySide,
+            cull_overlay: None,
             cull_pane_count: 2,
             cull_slots: Vec::new(),
             cull_focused_slot: 0,
@@ -434,7 +538,9 @@ impl AteljeApp {
             full_cache: HashMap::new(),
             full_cache_order: VecDeque::new(),
             darkroom_photo_idx: None,
+            darkroom_return_view: ViewMode::Gallery,
             darkroom_tab: DarkroomTab::Tone,
+            darkroom_hold_original: false,
             darkroom_thumb_fallback: None,
             darkroom_original: None,
             darkroom_edited: None,
@@ -447,7 +553,9 @@ impl AteljeApp {
             darkroom_generation: 0,
             mask_silhouette: None,
             mask_tool_active: false,
-            mask_brush_mode: MaskBrushMode::ClickSegment,
+            selection_mode: SelectionMode::Add,
+            selection_dragging: false,
+            selection_stroke: Vec::new(),
             show_mask_overlay: true,
             color_pick_cursor: None,
             darkroom_zoom: 1.0,
@@ -464,10 +572,13 @@ impl AteljeApp {
             ai_cancel: None,
             ai_progress: None,
             ai_active_label: String::new(),
+            ai_started_at: None,
+            ai_anim_phase: 0.0,
+            ai_anim_pending: false,
             ai_prompt_text: String::new(),
             ai_prompt_focused: false,
             ai_layer_cache: HashMap::new(),
-            ai_layer_fast: None,
+            ai_layer_fast_cache: HashMap::new(),
             save_menu_open: false,
             save_busy: false,
             saved_recipes: HashMap::new(),
@@ -1086,6 +1197,7 @@ impl AteljeApp {
                     self.erase_busy = false;
                     self.ai_cancel = None;
                     self.ai_progress = None;
+                    self.ai_started_at = None;
                     match result {
                         Ok(AiRunOutcome::Cancelled) => {
                             self.set_toast("Erase cancelled", cx);
@@ -1102,6 +1214,7 @@ impl AteljeApp {
                                 let _ = save_album_state(folder, &self.photos);
                             }
                             self.mask_silhouette = None;
+                            self.mask_tool_active = false;
                             self.full_cache.remove(&photo_idx);
                             self.load_full_photo(photo_idx);
                             self.set_toast(
@@ -1132,6 +1245,7 @@ impl AteljeApp {
                     self.ai_busy = None;
                     self.ai_cancel = None;
                     self.ai_progress = None;
+                    self.ai_started_at = None;
                     match result {
                         Ok((AiRunOutcome::Cancelled, _)) => {
                             self.set_toast(format!("{label} cancelled"), cx);
@@ -1143,17 +1257,26 @@ impl AteljeApp {
                             },
                             Some(rgba),
                         )) => {
-                            self.ai_layer_fast =
-                                Some((result_path.clone(), make_fast_preview_src(&rgba)));
+                            self.ai_layer_fast_cache
+                                .insert(result_path.clone(), make_fast_preview_src(&rgba));
                             self.ai_layer_cache.insert(result_path.clone(), rgba);
                             if photo_idx < self.photos.len() {
                                 self.push_recipe_undo(photo_idx);
-                                self.photos[photo_idx].recipe.ai_edit = Some(AiEditLayer {
+                                self.photos[photo_idx].recipe.normalize_ai_layers();
+                                let layer = AiEditLayer {
                                     kind,
                                     label: label.clone(),
                                     result_path,
                                     strength,
-                                });
+                                };
+                                let layers = &mut self.photos[photo_idx].recipe.ai_layers;
+                                if kind != AiEditKind::CustomPrompt
+                                    && let Some(slot) = layers.iter_mut().find(|l| l.kind == kind)
+                                {
+                                    *slot = layer;
+                                } else {
+                                    layers.push(layer);
+                                }
                                 if let Some(folder) = &self.current_folder {
                                     let _ = save_album_state(folder, &self.photos);
                                 }
@@ -1315,6 +1438,7 @@ impl AteljeApp {
             .copied()
             .collect();
         self.cull_focused_slot = 0;
+        self.cull_overlay = CullOverlayState::from_indices(&self.stacks[s_idx].photo_indices);
         self.view = ViewMode::Cull;
         self.ensure_cull_slots_hires();
         cx.notify();
@@ -1324,6 +1448,7 @@ impl AteljeApp {
         let Some(stack) = self.stacks.get(self.active_stack_idx) else {
             return;
         };
+        self.cull_mode = CullMode::SideBySide;
         let max_panes = stack.len().clamp(2, 3);
         let target = count.clamp(2, max_panes);
         self.cull_pane_count = target;
@@ -1343,7 +1468,113 @@ impl AteljeApp {
         cx.notify();
     }
 
+    pub fn set_cull_overlay_mode(&mut self, cx: &mut Context<Self>) {
+        let Some(stack) = self.stacks.get(self.active_stack_idx) else {
+            return;
+        };
+        self.cull_mode = CullMode::Overlay;
+        if self.cull_overlay.is_none() {
+            self.cull_overlay = CullOverlayState::from_indices(&stack.photo_indices);
+        }
+        self.ensure_cull_slots_hires();
+        cx.notify();
+    }
+
+    pub fn overlay_pick(&mut self, pick_challenger: bool, cx: &mut Context<Self>) {
+        let Some(ov) = self.cull_overlay.as_mut() else {
+            return;
+        };
+        if ov.pick(pick_challenger) {
+            self.ensure_cull_slots_hires();
+            cx.notify();
+        }
+    }
+
+    pub fn overlay_restart(&mut self, cx: &mut Context<Self>) {
+        if let Some(stack) = self.stacks.get(self.active_stack_idx) {
+            self.cull_overlay = CullOverlayState::from_indices(&stack.photo_indices);
+            self.ensure_cull_slots_hires();
+            cx.notify();
+        }
+    }
+
+    pub fn overlay_keep_winner_only(&mut self, cx: &mut Context<Self>) {
+        let Some(winner) = self.cull_overlay.as_ref().map(|o| o.champ) else {
+            return;
+        };
+        let Some(stack) = self.stacks.get(self.active_stack_idx).cloned() else {
+            return;
+        };
+        for &pid in &stack.photo_indices {
+            if let Some(p) = self.photos.get_mut(pid) {
+                let prev = p.decision;
+                let target = if pid == winner {
+                    PhotoDecision::Kept
+                } else {
+                    PhotoDecision::Undecided
+                };
+                if prev != target {
+                    p.decision = target;
+                    self.undo_stack.push(UndoAction::Decision { photo_idx: pid, prev });
+                }
+            }
+        }
+        self.redo_stack.clear();
+        if let Some(folder) = &self.current_folder {
+            let _ = save_album_state(folder, &self.photos);
+        }
+        self.set_toast("Marked winner as best", cx);
+    }
+
+    pub fn overlay_drop_losers(&mut self, cx: &mut Context<Self>) {
+        let Some(winner) = self.cull_overlay.as_ref().map(|o| o.champ) else {
+            return;
+        };
+        let Some(stack) = self.stacks.get(self.active_stack_idx).cloned() else {
+            return;
+        };
+        let mut dropped = 0usize;
+        for &pid in &stack.photo_indices {
+            if let Some(p) = self.photos.get_mut(pid) {
+                let prev = p.decision;
+                let target = if pid == winner {
+                    PhotoDecision::Kept
+                } else {
+                    dropped += 1;
+                    PhotoDecision::Dropped
+                };
+                if prev != target {
+                    p.decision = target;
+                    self.undo_stack.push(UndoAction::Decision { photo_idx: pid, prev });
+                }
+            }
+        }
+        self.redo_stack.clear();
+        if let Some(folder) = &self.current_folder {
+            let _ = save_album_state(folder, &self.photos);
+        }
+        self.set_toast(format!("Kept winner, dropped {dropped} duplicates"), cx);
+    }
+
     pub fn select_cull_filmstrip_photo(&mut self, photo_idx: usize, cx: &mut Context<Self>) {
+        if self.cull_mode == CullMode::Overlay {
+            if let Some(ov) = self.cull_overlay.as_mut()
+                && photo_idx != ov.champ
+            {
+                if let Some(cur_b) = ov.challenger
+                    && cur_b != photo_idx
+                {
+                    ov.queue.push_front(cur_b);
+                }
+                ov.queue.retain(|&id| id != photo_idx);
+                ov.losers.retain(|&id| id != photo_idx);
+                ov.challenger = Some(photo_idx);
+                ov.show_challenger = true;
+                self.ensure_cull_slots_hires();
+            }
+            cx.notify();
+            return;
+        }
         if let Some(pos) = self.cull_slots.iter().position(|&id| id == photo_idx) {
             self.cull_focused_slot = pos;
         } else if !self.cull_slots.is_empty() {
@@ -1381,14 +1612,73 @@ impl AteljeApp {
         cx.notify();
     }
 
-    pub fn keep_best_drop_rest(&mut self, cx: &mut Context<Self>) {
+    /// Computes the dynamic top-right Cull quick action label & target keep set based on actual decisions.
+    /// Returns `None` when every frame in the burst already has a decision.
+    pub fn cull_quick_action(&self) -> Option<(String, Vec<usize>)> {
+        let stack = self.stacks.get(self.active_stack_idx)?;
+        let kept: Vec<usize> = stack
+            .photo_indices
+            .iter()
+            .copied()
+            .filter(|&id| self.photos[id].decision == PhotoDecision::Kept)
+            .collect();
+        let undecided_n = stack
+            .photo_indices
+            .iter()
+            .filter(|&&id| self.photos[id].decision == PhotoDecision::Undecided)
+            .count();
+        if undecided_n == 0 {
+            return None;
+        }
+        if !kept.is_empty() {
+            let label = if kept.len() == 1 {
+                let id = kept[0];
+                let rank = stack
+                    .photo_indices
+                    .iter()
+                    .position(|&p| p == id)
+                    .map(|p| p + 1)
+                    .unwrap_or(1);
+                let star = if id == stack.best_idx { "★ " } else { "" };
+                format!("Keep {star}{rank} only")
+            } else {
+                format!("Drop {undecided_n} others")
+            };
+            return Some((label, kept));
+        }
+
+        // Pick focused frame if it isn't dropped, else first non-dropped frame
+        let target = self
+            .cull_focused_photo_idx()
+            .filter(|&id| self.photos[id].decision != PhotoDecision::Dropped)
+            .or_else(|| {
+                stack
+                    .photo_indices
+                    .iter()
+                    .copied()
+                    .find(|&id| self.photos[id].decision != PhotoDecision::Dropped)
+            })?;
+        let rank = stack
+            .photo_indices
+            .iter()
+            .position(|&p| p == target)
+            .map(|p| p + 1)
+            .unwrap_or(1);
+        let star = if target == stack.best_idx { "★ " } else { "" };
+        Some((format!("Keep {star}{rank} only"), vec![target]))
+    }
+
+    pub fn run_cull_quick_action(&mut self, cx: &mut Context<Self>) {
+        let Some((label, keep_ids)) = self.cull_quick_action() else {
+            return;
+        };
         let Some(stack) = self.stacks.get(self.active_stack_idx).cloned() else {
             return;
         };
         for &pid in &stack.photo_indices {
             if let Some(p) = self.photos.get_mut(pid) {
                 let prev = p.decision;
-                let target = if pid == stack.best_idx {
+                let target = if keep_ids.contains(&pid) {
                     PhotoDecision::Kept
                 } else {
                     PhotoDecision::Dropped
@@ -1403,7 +1693,7 @@ impl AteljeApp {
         if let Some(folder) = &self.current_folder {
             let _ = save_album_state(folder, &self.photos);
         }
-        self.set_toast("Kept sharpest #1, dropped duplicates", cx);
+        self.set_toast(label, cx);
     }
 
     fn ensure_cull_slots_hires(&mut self) {
@@ -1411,10 +1701,24 @@ impl AteljeApp {
             return;
         };
         let stack_id = stack.id;
-        let to_load: Vec<(usize, PhotoItem)> = self
-            .cull_slots
-            .iter()
-            .copied()
+        let mut wanted: Vec<usize> = self.cull_slots.clone();
+        if let Some(ov) = &self.cull_overlay {
+            if !wanted.contains(&ov.champ) {
+                wanted.push(ov.champ);
+            }
+            if let Some(b) = ov.challenger
+                && !wanted.contains(&b)
+            {
+                wanted.push(b);
+            }
+            if let Some(&next) = ov.queue.front()
+                && !wanted.contains(&next)
+            {
+                wanted.push(next);
+            }
+        }
+        let to_load: Vec<(usize, PhotoItem)> = wanted
+            .into_iter()
             .filter(|id| !self.cull_full_imgs.contains_key(id) && !self.cull_loading_ids.contains(id))
             .filter_map(|id| self.photos.get(id).cloned().map(|p| (id, p)))
             .collect();
@@ -1460,40 +1764,58 @@ impl AteljeApp {
         });
     }
 
+    pub fn is_ai_busy(&self) -> bool {
+        self.ai_busy.is_some() || self.erase_busy
+    }
+
     pub fn open_darkroom(&mut self, photo_idx: usize, cx: &mut Context<Self>) {
         if photo_idx >= self.photos.len() {
             return;
         }
-        if self.ai_busy.is_some() || self.erase_busy {
+        if self.view == ViewMode::Cull {
+            self.darkroom_return_view = ViewMode::Cull;
+        } else if self.view == ViewMode::Gallery {
+            self.darkroom_return_view = ViewMode::Gallery;
+        }
+        if self.is_ai_busy() {
             self.cancel_active_ai(cx);
         }
-        // Validate any persisted cached AI layer on disk so missing cache files never break rendering
-        if let Some(layer) = self.photos[photo_idx].recipe.ai_edit.clone() {
-            if layer.result_path.is_file() {
-                if !self.ai_layer_cache.contains_key(&layer.result_path)
-                    && let Ok(img) = image::open(&layer.result_path)
-                {
-                    let rgba = Arc::new(img.to_rgba8());
-                    self.ai_layer_fast =
-                        Some((layer.result_path.clone(), make_fast_preview_src(&rgba)));
-                    self.ai_layer_cache.insert(layer.result_path, rgba);
-                } else if let Some(cached) = self.ai_layer_cache.get(&layer.result_path) {
-                    self.ai_layer_fast =
-                        Some((layer.result_path.clone(), make_fast_preview_src(cached)));
-                }
-            } else {
-                self.photos[photo_idx].recipe.ai_edit = None;
+        self.photos[photo_idx].recipe.normalize_ai_layers();
+        let valid_layers: Vec<AiEditLayer> = self.photos[photo_idx]
+            .recipe
+            .ai_layers
+            .iter()
+            .filter(|layer| layer.result_path.is_file())
+            .cloned()
+            .collect();
+        for layer in &valid_layers {
+            if !self.ai_layer_cache.contains_key(&layer.result_path)
+                && let Ok(img) = image::open(&layer.result_path)
+            {
+                let rgba = Arc::new(img.to_rgba8());
+                self.ai_layer_fast_cache
+                    .insert(layer.result_path.clone(), make_fast_preview_src(&rgba));
+                self.ai_layer_cache.insert(layer.result_path.clone(), rgba);
+            } else if let Some(cached) = self.ai_layer_cache.get(&layer.result_path) {
+                self.ai_layer_fast_cache
+                    .entry(layer.result_path.clone())
+                    .or_insert_with(|| make_fast_preview_src(cached));
             }
         }
+        self.photos[photo_idx].recipe.ai_layers = valid_layers;
         self.darkroom_photo_idx = Some(photo_idx);
         self.view = ViewMode::Darkroom;
         self.split_compare = false;
+        self.darkroom_hold_original = false;
         self.erase_menu_open = false;
         self.save_menu_open = false;
         self.darkroom_zoom = 1.0;
         self.darkroom_pan = (0.0, 0.0);
         self.dragging_pan = false;
         self.mask_tool_active = false;
+        self.selection_mode = SelectionMode::Add;
+        self.selection_dragging = false;
+        self.selection_stroke.clear();
         self.color_pick_cursor = None;
         let thumb = self.thumbs.get(&photo_idx).cloned();
         self.darkroom_thumb_fallback = thumb.clone();
@@ -1516,6 +1838,19 @@ impl AteljeApp {
     }
 
     pub fn tick_darkroom_fade(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_ai_busy() {
+            let start = *self.ai_started_at.get_or_insert_with(Instant::now);
+            self.ai_anim_phase = start.elapsed().as_secs_f32();
+            if !self.ai_anim_pending {
+                self.ai_anim_pending = true;
+                cx.on_next_frame(window, |this, _, cx| {
+                    this.ai_anim_pending = false;
+                    if this.is_ai_busy() {
+                        cx.notify();
+                    }
+                });
+            }
+        }
         let Some(start) = self.darkroom_fade_start else {
             return;
         };
@@ -1617,24 +1952,25 @@ impl AteljeApp {
             return;
         };
         let mut recipe = self.photos[photo_idx].recipe.clone();
+        recipe.normalize_ai_layers();
         if self.darkroom_tab == DarkroomTab::CropDoc {
             recipe.crop_doc.crop_rect = [0.0, 0.0, 1.0, 1.0];
         }
-        let ai_layer = recipe.ai_edit.as_ref().and_then(|layer| {
-            if let Some((cached_p, fast)) = &self.ai_layer_fast
-                && cached_p == &layer.result_path
-            {
-                return Some(fast.clone());
+        let mut ai_imgs = HashMap::new();
+        for layer in recipe.active_ai_layers() {
+            if let Some(fast) = self.ai_layer_fast_cache.get(&layer.result_path) {
+                ai_imgs.insert(layer.result_path.clone(), fast.clone());
+            } else if let Some(full) = self.ai_layer_cache.get(&layer.result_path) {
+                ai_imgs.insert(layer.result_path.clone(), full.clone());
             }
-            self.ai_layer_cache.get(&layer.result_path).cloned()
-        });
+        }
         self.darkroom_generation = self.darkroom_generation.wrapping_add(1);
         let show_tint = if self.show_mask_overlay && recipe.active_mask.is_some() {
             Some(self.theme.scheme.primary)
         } else {
             None
         };
-        let edited = render_edited(&src, &recipe, None, ai_layer.as_deref(), show_tint);
+        let edited = render_edited(&src, &recipe, None, &ai_imgs, show_tint);
         self.darkroom_edited = Some(rgba_image_to_render_image(edited));
         cx.notify();
     }
@@ -1647,14 +1983,19 @@ impl AteljeApp {
             return;
         };
         let mut recipe = self.photos[photo_idx].recipe.clone();
+        recipe.normalize_ai_layers();
         if self.darkroom_tab == DarkroomTab::CropDoc {
             recipe.crop_doc.crop_rect = [0.0, 0.0, 1.0, 1.0];
         }
-        let ai_cached = recipe
-            .ai_edit
-            .as_ref()
-            .and_then(|l| self.ai_layer_cache.get(&l.result_path).cloned());
-        let ai_path = recipe.ai_edit.as_ref().map(|l| l.result_path.clone());
+        let mut ai_cached = HashMap::new();
+        let mut missing_paths = Vec::new();
+        for layer in recipe.active_ai_layers() {
+            if let Some(img) = self.ai_layer_cache.get(&layer.result_path) {
+                ai_cached.insert(layer.result_path.clone(), img.clone());
+            } else {
+                missing_paths.push(layer.result_path.clone());
+            }
+        }
         self.darkroom_generation = self.darkroom_generation.wrapping_add(1);
         let generation = self.darkroom_generation;
         let show_tint = if self.show_mask_overlay && recipe.active_mask.is_some() {
@@ -1669,12 +2010,12 @@ impl AteljeApp {
             let overlay = overlay_path
                 .and_then(|p| image::open(p).ok())
                 .map(|i| i.to_rgba8());
-            let ai_loaded = ai_cached.or_else(|| {
-                ai_path
-                    .and_then(|p| image::open(p).ok())
-                    .map(|i| Arc::new(i.to_rgba8()))
-            });
-            let edited = render_edited(&src, &recipe, overlay.as_ref(), ai_loaded.as_deref(), show_tint);
+            for p in missing_paths {
+                if let Ok(img) = image::open(&p) {
+                    ai_cached.insert(p, Arc::new(img.to_rgba8()));
+                }
+            }
+            let edited = render_edited(&src, &recipe, overlay.as_ref(), &ai_cached, show_tint);
             let preview = rgba_image_to_render_image(edited);
             let _ = tx.send(BgEvent::EditedPreviewReady {
                 photo_idx,
@@ -1820,6 +2161,9 @@ impl AteljeApp {
     }
 
     pub fn reset_all_edits(&mut self, cx: &mut Context<Self>) {
+        if self.is_ai_busy() {
+            return;
+        }
         let Some(idx) = self.darkroom_photo_idx else {
             return;
         };
@@ -1830,6 +2174,8 @@ impl AteljeApp {
         self.photos[idx].recipe = EditRecipe::default();
         self.mask_silhouette = None;
         self.mask_tool_active = false;
+        self.selection_dragging = false;
+        self.selection_stroke.clear();
         if let Some(folder) = &self.current_folder {
             let _ = save_album_state(folder, &self.photos);
         }
@@ -1837,6 +2183,9 @@ impl AteljeApp {
     }
 
     pub fn set_fader_normalized(&mut self, kind: FaderKind, norm: f32, record_undo: bool, cx: &mut Context<Self>) {
+        if self.is_ai_busy() {
+            return;
+        }
         let Some(idx) = self.darkroom_photo_idx else {
             return;
         };
@@ -1845,6 +2194,7 @@ impl AteljeApp {
         }
         let t = norm.clamp(0.0, 1.0);
         let recipe = &mut self.photos[idx].recipe;
+        recipe.normalize_ai_layers();
         match kind {
             FaderKind::Shadows => recipe.tone.shadows = ((t * 200.0) - 100.0).round(),
             FaderKind::Highlights => recipe.tone.highlights = ((t * 200.0) - 100.0).round(),
@@ -1856,8 +2206,8 @@ impl AteljeApp {
             FaderKind::ColorTolerance => recipe.color_pick.tolerance = ((0.03 + t * 0.19) * 1000.0).round() / 1000.0,
             FaderKind::DoubleOpacity => recipe.double_exp.opacity = (t * 100.0).round() / 100.0,
             FaderKind::Rotation => recipe.crop_doc.rotation_deg = (((t * 30.0) - 15.0) * 10.0).round() / 10.0,
-            FaderKind::AiStrength => {
-                if let Some(ai) = &mut recipe.ai_edit {
+            FaderKind::AiLayerStrength(layer_idx) => {
+                if let Some(ai) = recipe.ai_layers.get_mut(layer_idx) {
                     ai.strength = (t * 100.0).round() / 100.0;
                 }
             }
@@ -1995,11 +2345,15 @@ impl AteljeApp {
     }
 
     pub fn reset_fader(&mut self, kind: FaderKind, cx: &mut Context<Self>) {
+        if self.is_ai_busy() {
+            return;
+        }
         let Some(idx) = self.darkroom_photo_idx else {
             return;
         };
         self.push_recipe_undo(idx);
         let recipe = &mut self.photos[idx].recipe;
+        recipe.normalize_ai_layers();
         match kind {
             FaderKind::Shadows => recipe.tone.shadows = 0.0,
             FaderKind::Highlights => recipe.tone.highlights = 0.0,
@@ -2011,9 +2365,14 @@ impl AteljeApp {
             FaderKind::ColorTolerance => recipe.color_pick.tolerance = 0.09,
             FaderKind::DoubleOpacity => recipe.double_exp.opacity = 0.55,
             FaderKind::Rotation => recipe.crop_doc.rotation_deg = 0.0,
-            FaderKind::AiStrength => {
-                recipe.ai_edit = None;
+            FaderKind::AiLayerStrength(layer_idx) => {
+                if layer_idx < recipe.ai_layers.len() {
+                    recipe.ai_layers.remove(layer_idx);
+                }
             }
+        }
+        if let Some(folder) = &self.current_folder {
+            let _ = save_album_state(folder, &self.photos);
         }
         self.schedule_darkroom_render(cx);
     }
@@ -2121,7 +2480,173 @@ impl AteljeApp {
         self.schedule_darkroom_render(cx);
     }
 
+    pub fn is_auto_fix_applied(&self, photo_idx: usize) -> bool {
+        let Some(photo) = self.photos.get(photo_idx) else {
+            return false;
+        };
+        if !photo.issues.is_empty() {
+            (0..photo.issues.len()).all(|i| self.is_issue_applied(photo_idx, i))
+        } else {
+            let t = &photo.recipe.tone;
+            t.shadows >= 10.0 && t.highlights <= -8.0 && t.vibrance >= 6.0
+        }
+    }
+
+    pub fn toggle_auto_fix(&mut self, cx: &mut Context<Self>) {
+        if self.is_ai_busy() {
+            return;
+        }
+        let Some(photo_idx) = self.darkroom_photo_idx else {
+            return;
+        };
+        let already = self.is_auto_fix_applied(photo_idx);
+        let issues = self.photos[photo_idx].issues.clone();
+        self.push_recipe_undo(photo_idx);
+        let recipe = &mut self.photos[photo_idx].recipe;
+        if !issues.is_empty() {
+            for issue in &issues {
+                match issue.kind {
+                    IssueKind::Straighten { angle_deg } => {
+                        recipe.crop_doc.rotation_deg = if already { 0.0 } else { angle_deg };
+                    }
+                    IssueKind::LiftShadows { strength } => {
+                        recipe.tone.shadows = if already { 0.0 } else { strength };
+                    }
+                    IssueKind::RecoverHighlights { strength } => {
+                        recipe.tone.highlights = if already { 0.0 } else { -strength };
+                    }
+                    IssueKind::Dehaze { strength } => {
+                        recipe.tone.dehaze = if already { 0.0 } else { strength };
+                    }
+                    IssueKind::Denoise { strength } => {
+                        recipe.tone.denoise = if already { 0.0 } else { strength };
+                    }
+                    IssueKind::DocumentScan => {
+                        recipe.crop_doc.doc_scan = if already {
+                            DocScanMode::Off
+                        } else {
+                            DocScanMode::Color
+                        };
+                    }
+                    IssueKind::SoftFocus => {
+                        recipe.tone.detail = if already { 0.0 } else { 28.0 };
+                    }
+                }
+            }
+        } else if already {
+            recipe.tone.shadows = 0.0;
+            recipe.tone.highlights = 0.0;
+            recipe.tone.vibrance = 0.0;
+            recipe.tone.detail = 0.0;
+        } else {
+            recipe.tone.shadows = 14.0;
+            recipe.tone.highlights = -12.0;
+            recipe.tone.vibrance = 10.0;
+            recipe.tone.detail = 10.0;
+        }
+        if let Some(folder) = &self.current_folder {
+            let _ = save_album_state(folder, &self.photos);
+        }
+        self.schedule_darkroom_render(cx);
+    }
+
+    pub fn begin_selection_stroke(&mut self, u: f32, v: f32, cx: &mut Context<Self>) {
+        if self.is_ai_busy() {
+            return;
+        }
+        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+            return;
+        }
+        self.selection_dragging = true;
+        self.selection_stroke.clear();
+        self.selection_stroke.push((u, v));
+        cx.notify();
+    }
+
+    pub fn extend_selection_stroke(&mut self, u: f32, v: f32, cx: &mut Context<Self>) {
+        if !self.selection_dragging {
+            return;
+        }
+        let u = u.clamp(0.0, 1.0);
+        let v = v.clamp(0.0, 1.0);
+        if let Some(&(lu, lv)) = self.selection_stroke.last() {
+            let dist = ((u - lu).powi(2) + (v - lv).powi(2)).sqrt();
+            if dist < 0.004 {
+                return;
+            }
+        }
+        self.selection_stroke.push((u, v));
+        cx.notify();
+    }
+
+    pub fn finish_selection_stroke(&mut self, cx: &mut Context<Self>) {
+        if !self.selection_dragging {
+            return;
+        }
+        self.selection_dragging = false;
+        let stroke = std::mem::take(&mut self.selection_stroke);
+        if stroke.is_empty() {
+            cx.notify();
+            return;
+        }
+        let Some(photo_idx) = self.darkroom_photo_idx else {
+            return;
+        };
+        let Some(src) = self.full_cache.get(&photo_idx).cloned() else {
+            return;
+        };
+        let turns = self.photos[photo_idx].recipe.crop_doc.quarter_turns % 4;
+        let seg_src = match turns {
+            1 => image::imageops::rotate90(&*src),
+            2 => image::imageops::rotate180(&*src),
+            3 => image::imageops::rotate270(&*src),
+            _ => (*src).clone(),
+        };
+
+        let mut max_span = 0.0f32;
+        let (u0, v0) = stroke[0];
+        for &(u, v) in &stroke {
+            max_span = max_span.max(((u - u0).powi(2) + (v - v0).powi(2)).sqrt());
+        }
+
+        let add = self.selection_mode == SelectionMode::Add;
+        self.push_recipe_undo(photo_idx);
+
+        if max_span < 0.015 {
+            let tapped = segment_at_point(&seg_src, u0, v0);
+            if let Some(existing) = self.photos[photo_idx].recipe.active_mask.as_mut() {
+                existing.union_with(&tapped, add);
+            } else if add {
+                let mut hi = MaskData::new_for_image(seg_src.width(), seg_src.height());
+                hi.union_with(&tapped, true);
+                self.photos[photo_idx].recipe.active_mask = Some(hi);
+            }
+        } else {
+            let mask = self.photos[photo_idx]
+                .recipe
+                .active_mask
+                .get_or_insert_with(|| MaskData::new_for_image(seg_src.width(), seg_src.height()));
+            mask.apply_selection_stroke(&stroke, 0.026, add);
+        }
+
+        if self.photos[photo_idx]
+            .recipe
+            .active_mask
+            .as_ref()
+            .is_some_and(MaskData::is_empty)
+        {
+            self.photos[photo_idx].recipe.active_mask = None;
+        } else {
+            self.show_mask_overlay = true;
+        }
+        self.rebuild_mask_silhouette();
+        self.schedule_darkroom_render(cx);
+    }
+
     pub fn handle_stage_click(&mut self, u: f32, v: f32, cx: &mut Context<Self>) {
+        if self.is_ai_busy() {
+            return;
+        }
         if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
             return;
         }
@@ -2162,41 +2687,14 @@ impl AteljeApp {
                 }
                 self.schedule_darkroom_render(cx);
             }
-            DarkroomTab::Tone => {
-                if !self.mask_tool_active && self.photos[photo_idx].recipe.active_mask.is_none() {
-                    return;
-                }
-                self.push_recipe_undo(photo_idx);
-                let seg_src = oriented();
-                match self.mask_brush_mode {
-                    MaskBrushMode::ClickSegment => {
-                        let mask = segment_at_point(&seg_src, u, v);
-                        self.photos[photo_idx].recipe.active_mask = Some(mask);
-                        self.show_mask_overlay = true;
-                    }
-                    MaskBrushMode::PaintAdd | MaskBrushMode::PaintSubtract => {
-                        let add = self.mask_brush_mode == MaskBrushMode::PaintAdd;
-                        let mask = self.photos[photo_idx]
-                            .recipe
-                            .active_mask
-                            .get_or_insert_with(|| MaskData {
-                                width: 256,
-                                height: 256,
-                                alpha: vec![0; 256 * 256],
-                                inverted: false,
-                            });
-                        mask.paint_circle(u, v, 0.045, add);
-                        self.show_mask_overlay = true;
-                    }
-                }
-                self.rebuild_mask_silhouette();
-                self.schedule_darkroom_render(cx);
-            }
-            DarkroomTab::DoubleExposure | DarkroomTab::CropDoc => {}
+            DarkroomTab::Tone | DarkroomTab::DoubleExposure | DarkroomTab::CropDoc => {}
         }
     }
 
     pub fn invert_active_mask(&mut self, cx: &mut Context<Self>) {
+        if self.is_ai_busy() {
+            return;
+        }
         let Some(photo_idx) = self.darkroom_photo_idx else {
             return;
         };
@@ -2211,11 +2709,15 @@ impl AteljeApp {
         let Some(photo_idx) = self.darkroom_photo_idx else {
             return;
         };
-        self.push_recipe_undo(photo_idx);
-        self.photos[photo_idx].recipe.active_mask = None;
+        if self.photos[photo_idx].recipe.active_mask.is_some() {
+            self.push_recipe_undo(photo_idx);
+            self.photos[photo_idx].recipe.active_mask = None;
+        }
         self.mask_silhouette = None;
         self.mask_tool_active = false;
-        self.mask_brush_mode = MaskBrushMode::ClickSegment;
+        self.selection_mode = SelectionMode::Add;
+        self.selection_dragging = false;
+        self.selection_stroke.clear();
         self.schedule_darkroom_render(cx);
     }
 
@@ -2233,7 +2735,7 @@ impl AteljeApp {
     }
 
     pub fn cancel_active_ai(&mut self, cx: &mut Context<Self>) {
-        let was_busy = self.ai_busy.is_some() || self.erase_busy;
+        let was_busy = self.is_ai_busy();
         if let Some(token) = self.ai_cancel.take() {
             token.cancel();
         }
@@ -2241,14 +2743,19 @@ impl AteljeApp {
         self.ai_busy = None;
         self.erase_busy = false;
         self.ai_progress = None;
+        self.ai_started_at = None;
         if was_busy {
-            self.set_toast("AI operation cancelled", cx);
+            self.set_toast("Cancelled", cx);
         } else {
             cx.notify();
         }
     }
 
     pub fn toggle_ai_studio_tool(&mut self, kind: AiEditKind, cx: &mut Context<Self>) {
+        if kind == AiEditKind::AutoFix {
+            self.toggle_auto_fix(cx);
+            return;
+        }
         let Some(photo_idx) = self.darkroom_photo_idx else {
             return;
         };
@@ -2256,39 +2763,30 @@ impl AteljeApp {
             self.cancel_active_ai(cx);
             return;
         }
-        if self.ai_busy.is_some() || self.erase_busy {
+        if self.is_ai_busy() {
             return;
         }
-        if self.photos[photo_idx]
+        self.photos[photo_idx].recipe.normalize_ai_layers();
+        if let Some(pos) = self.photos[photo_idx]
             .recipe
-            .ai_edit
-            .as_ref()
-            .is_some_and(|a| a.kind == kind && a.strength > 0.005)
+            .ai_layers
+            .iter()
+            .position(|a| a.kind == kind && a.strength > 0.005)
         {
-            self.clear_ai_edit(cx);
+            self.push_recipe_undo(photo_idx);
+            self.photos[photo_idx].recipe.ai_layers.remove(pos);
+            if let Some(folder) = &self.current_folder {
+                let _ = save_album_state(folder, &self.photos);
+            }
+            self.schedule_darkroom_render(cx);
             return;
         }
         self.run_ai_edit(kind, None, cx);
     }
 
-    pub fn clear_ai_edit(&mut self, cx: &mut Context<Self>) {
-        let Some(photo_idx) = self.darkroom_photo_idx else {
-            return;
-        };
-        if self.photos[photo_idx].recipe.ai_edit.is_none() {
-            return;
-        }
-        self.push_recipe_undo(photo_idx);
-        self.photos[photo_idx].recipe.ai_edit = None;
-        if let Some(folder) = &self.current_folder {
-            let _ = save_album_state(folder, &self.photos);
-        }
-        self.schedule_darkroom_render(cx);
-    }
-
     pub fn submit_ai_prompt(&mut self, cx: &mut Context<Self>) {
         let prompt = self.ai_prompt_text.trim().to_string();
-        if prompt.is_empty() || self.ai_busy.is_some() || self.erase_busy {
+        if prompt.is_empty() || self.is_ai_busy() {
             return;
         }
         self.ai_prompt_focused = false;
@@ -2304,7 +2802,7 @@ impl AteljeApp {
         let Some(photo_idx) = self.darkroom_photo_idx else {
             return;
         };
-        if self.ai_busy.is_some() || self.erase_busy {
+        if self.is_ai_busy() {
             return;
         }
         let Some(base_src) = self.full_cache.get(&photo_idx).cloned() else {
@@ -2312,17 +2810,27 @@ impl AteljeApp {
             return;
         };
 
-        // Chain onto active AI edit when running a different tool or follow-up prompt
-        let input_img = if let Some(prev_ai) = &self.photos[photo_idx].recipe.ai_edit
-            && prev_ai.kind != kind
-            && prev_ai.strength > 0.005
-            && let Some(prev_rgba) = self.ai_layer_cache.get(&prev_ai.result_path)
-        {
+        self.photos[photo_idx].recipe.normalize_ai_layers();
+        // Chain onto active stacked AI layers (excluding an existing layer of the same kind if re-running)
+        let prev_layers: Vec<AiEditLayer> = self.photos[photo_idx]
+            .recipe
+            .ai_layers
+            .iter()
+            .filter(|l| (kind == AiEditKind::CustomPrompt || l.kind != kind) && l.strength > 0.005)
+            .cloned()
+            .collect();
+        let input_img = if !prev_layers.is_empty() {
             let blend_only = EditRecipe {
-                ai_edit: Some(prev_ai.clone()),
+                ai_layers: prev_layers,
                 ..Default::default()
             };
-            Arc::new(render_edited(&base_src, &blend_only, None, Some(prev_rgba), None))
+            Arc::new(render_edited(
+                &base_src,
+                &blend_only,
+                None,
+                &self.ai_layer_cache,
+                None,
+            ))
         } else {
             base_src
         };
@@ -2375,14 +2883,23 @@ impl AteljeApp {
         let expected_cache =
             ai_cache_path(&out_dir, &path, &input_img, &tag, resolved_prompt, mask.as_ref());
         if let Some(rgba) = self.ai_layer_cache.get(&expected_cache).cloned() {
-            self.ai_layer_fast = Some((expected_cache.clone(), make_fast_preview_src(&rgba)));
+            self.ai_layer_fast_cache
+                .insert(expected_cache.clone(), make_fast_preview_src(&rgba));
             self.push_recipe_undo(photo_idx);
-            self.photos[photo_idx].recipe.ai_edit = Some(AiEditLayer {
+            let layer = AiEditLayer {
                 kind,
                 label: label.clone(),
                 result_path: expected_cache,
                 strength,
-            });
+            };
+            let layers = &mut self.photos[photo_idx].recipe.ai_layers;
+            if kind != AiEditKind::CustomPrompt
+                && let Some(slot) = layers.iter_mut().find(|l| l.kind == kind)
+            {
+                *slot = layer;
+            } else {
+                layers.push(layer);
+            }
             if let Some(folder) = &self.current_folder {
                 let _ = save_album_state(folder, &self.photos);
             }
@@ -2397,15 +2914,24 @@ impl AteljeApp {
             && let Ok(img) = image::open(&expected_cache)
         {
             let rgba = Arc::new(img.to_rgba8());
-            self.ai_layer_fast = Some((expected_cache.clone(), make_fast_preview_src(&rgba)));
+            self.ai_layer_fast_cache
+                .insert(expected_cache.clone(), make_fast_preview_src(&rgba));
             self.ai_layer_cache.insert(expected_cache.clone(), rgba);
             self.push_recipe_undo(photo_idx);
-            self.photos[photo_idx].recipe.ai_edit = Some(AiEditLayer {
+            let layer = AiEditLayer {
                 kind,
                 label: label.clone(),
                 result_path: expected_cache,
                 strength,
-            });
+            };
+            let layers = &mut self.photos[photo_idx].recipe.ai_layers;
+            if kind != AiEditKind::CustomPrompt
+                && let Some(slot) = layers.iter_mut().find(|l| l.kind == kind)
+            {
+                *slot = layer;
+            } else {
+                layers.push(layer);
+            }
             if let Some(folder) = &self.current_folder {
                 let _ = save_album_state(folder, &self.photos);
             }
@@ -2416,7 +2942,7 @@ impl AteljeApp {
         }
 
         if !self.config.ai.has_flux2_edit() {
-            self.set_toast("FLUX.2-klein-4B GGUF or sd-cli not found", cx);
+            self.set_toast("Fibo 2.0 / FLUX.2 weights or sd-cli not found", cx);
             return;
         }
 
@@ -2432,9 +2958,11 @@ impl AteljeApp {
         self.ai_cancel = Some(cancel.clone());
         self.ai_busy = Some(kind);
         self.ai_active_label = label.clone();
+        self.ai_started_at = Some(Instant::now());
+        self.ai_anim_phase = 0.0;
         self.ai_progress = Some(AiProgress {
-            stage: "Starting FLUX.2…".into(),
-            fraction: 0.02,
+            stage: kind.busy_label().into(),
+            fraction: 0.04,
         });
 
         std::thread::spawn(move || {
@@ -2508,9 +3036,11 @@ impl AteljeApp {
         self.erase_busy = true;
         self.erase_menu_open = false;
         self.ai_active_label = "Erase".into();
+        self.ai_started_at = Some(Instant::now());
+        self.ai_anim_phase = 0.0;
         self.ai_progress = Some(AiProgress {
-            stage: "Starting FLUX.1-Fill…".into(),
-            fraction: 0.02,
+            stage: "Erasing selection…".into(),
+            fraction: 0.04,
         });
         let path = self.photos[photo_idx].path.clone();
         let toolchain = self.config.ai.clone();
@@ -2612,14 +3142,14 @@ impl AteljeApp {
                     .as_ref()
                     .and_then(|p| image::open(p).ok())
                     .map(|i| i.to_rgba8());
-                let ai_layer = photo
-                    .recipe
-                    .ai_edit
-                    .as_ref()
-                    .and_then(|a| image::open(&a.result_path).ok())
-                    .map(|i| i.to_rgba8());
+                let mut ai_imgs = HashMap::new();
+                for layer in photo.recipe.active_ai_layers() {
+                    if let Ok(img) = image::open(&layer.result_path) {
+                        ai_imgs.insert(layer.result_path.clone(), Arc::new(img.to_rgba8()));
+                    }
+                }
                 let rendered =
-                    render_edited(&full, &photo.recipe, overlay.as_ref(), ai_layer.as_ref(), None);
+                    render_edited(&full, &photo.recipe, overlay.as_ref(), &ai_imgs, None);
 
                 let stem = photo
                     .path
@@ -2772,7 +3302,7 @@ impl AteljeApp {
         if key == "escape" {
             if self.ai_prompt_focused {
                 self.ai_prompt_focused = false;
-            } else if self.ai_busy.is_some() || self.erase_busy {
+            } else if self.is_ai_busy() {
                 self.cancel_active_ai(cx);
                 return;
             } else if self.settings_open {
@@ -2781,9 +3311,33 @@ impl AteljeApp {
                 self.source_menu_open = false;
             } else if self.save_menu_open {
                 self.save_menu_open = false;
+            } else if self.erase_menu_open {
+                self.erase_menu_open = false;
+            } else if self.selection_dragging {
+                self.selection_dragging = false;
+                self.selection_stroke.clear();
+            } else if self.dragging_crop.is_some() {
+                if let Some(idx) = self.darkroom_photo_idx {
+                    self.photos[idx].recipe.crop_doc.crop_rect = self.crop_drag_orig;
+                }
+                self.dragging_crop = None;
+            } else if self.view == ViewMode::Darkroom
+                && (self.mask_tool_active
+                    || self
+                        .darkroom_photo_idx
+                        .and_then(|i| self.photos.get(i))
+                        .is_some_and(|p| p.recipe.active_mask.is_some()))
+            {
+                self.clear_active_mask(cx);
+                return;
             } else if self.split_compare {
                 self.split_compare = false;
-            } else if matches!(self.view, ViewMode::Darkroom | ViewMode::Cull) {
+            } else if self.view == ViewMode::Darkroom && self.darkroom_tab != DarkroomTab::Tone {
+                self.set_darkroom_tab(DarkroomTab::Tone, cx);
+                return;
+            } else if self.view == ViewMode::Darkroom {
+                self.view = self.darkroom_return_view;
+            } else if self.view == ViewMode::Cull {
                 self.view = ViewMode::Gallery;
             }
             cx.notify();
@@ -2836,18 +3390,30 @@ impl AteljeApp {
         }
 
         if ctrl && key == "z" {
-            if shift {
-                self.redo(cx);
-            } else {
-                self.undo(cx);
+            if self.view == ViewMode::Cull
+                && self.cull_mode == CullMode::Overlay
+                && !shift
+                && let Some(ov) = self.cull_overlay.as_mut()
+                && ov.undo()
+            {
+                self.ensure_cull_slots_hires();
+                cx.notify();
+                return;
+            }
+            if !self.is_ai_busy() {
+                if shift {
+                    self.redo(cx);
+                } else {
+                    self.undo(cx);
+                }
             }
             return;
         }
-        if ctrl && key == "y" {
+        if ctrl && key == "y" && !self.is_ai_busy() {
             self.redo(cx);
             return;
         }
-        if ctrl && key == "s" && self.view == ViewMode::Darkroom {
+        if ctrl && key == "s" && self.view == ViewMode::Darkroom && !self.is_ai_busy() {
             self.save_darkroom_photo(shift, cx);
             return;
         }
@@ -2863,6 +3429,43 @@ impl AteljeApp {
             }
             ViewMode::Cull => {
                 let hk = self.config.hotkeys.clone();
+                if key == "tab" {
+                    self.step_cull_stack(if shift { -1 } else { 1 }, cx);
+                    return;
+                }
+                if self.cull_mode == CullMode::Overlay {
+                    if key == "space" {
+                        if let Some(ov) = self.cull_overlay.as_mut()
+                            && !ov.show_challenger
+                            && ov.challenger.is_some()
+                        {
+                            ov.show_challenger = true;
+                            cx.notify();
+                        }
+                    } else if key == "1" || key == "left" || key == hk.prev_frame {
+                        self.overlay_pick(false, cx);
+                    } else if key == "2" || key == "right" || key == hk.next_frame {
+                        self.overlay_pick(true, cx);
+                    } else if key == hk.edit || key == "enter" {
+                        if let Some(ov) = &self.cull_overlay {
+                            self.open_darkroom(ov.visible_photo(), cx);
+                        }
+                    } else if key == hk.undo {
+                        if let Some(ov) = self.cull_overlay.as_mut()
+                            && ov.undo()
+                        {
+                            self.ensure_cull_slots_hires();
+                            cx.notify();
+                        }
+                    } else if key == "=" || key == "+" {
+                        self.adjust_cull_zoom(1.25, cx);
+                    } else if key == "-" {
+                        self.adjust_cull_zoom(0.8, cx);
+                    } else if key == "0" {
+                        self.reset_cull_view(cx);
+                    }
+                    return;
+                }
                 if key == "1" {
                     self.cull_focused_slot = 0;
                     cx.notify();
@@ -2895,8 +3498,8 @@ impl AteljeApp {
                     if let Some(idx) = self.cull_focused_photo_idx() {
                         self.open_darkroom(idx, cx);
                     }
-                } else if key == hk.next_stack || key == "space" {
-                    self.step_cull_stack(1, cx);
+                } else if key == hk.next_stack {
+                    self.step_cull_stack(if shift { -1 } else { 1 }, cx);
                 } else if key == hk.undo {
                     self.undo(cx);
                 } else if key == "=" || key == "+" {
@@ -2909,24 +3512,34 @@ impl AteljeApp {
             }
             ViewMode::Darkroom => {
                 if key == "space" {
-                    if !self.split_compare {
-                        self.split_compare = true;
+                    if !self.darkroom_hold_original {
+                        self.darkroom_hold_original = true;
                         cx.notify();
                     }
                 } else if key == "tab" {
-                    self.panel_hidden = !self.panel_hidden;
-                    cx.notify();
+                    if shift {
+                        let prev = match self.darkroom_tab {
+                            DarkroomTab::Tone => DarkroomTab::CropDoc,
+                            DarkroomTab::ColorPick => DarkroomTab::Tone,
+                            DarkroomTab::DoubleExposure => DarkroomTab::ColorPick,
+                            DarkroomTab::CropDoc => DarkroomTab::DoubleExposure,
+                        };
+                        self.set_darkroom_tab(prev, cx);
+                    } else {
+                        self.panel_hidden = !self.panel_hidden;
+                        cx.notify();
+                    }
                 } else if key == "=" || key == "+" {
                     self.adjust_darkroom_zoom(1.25, cx);
                 } else if key == "-" {
                     self.adjust_darkroom_zoom(0.8, cx);
                 } else if key == "0" {
                     self.reset_darkroom_view(cx);
-                } else if key == "[" {
+                } else if key == "[" && !self.is_ai_busy() {
                     self.rotate_darkroom_90(-1, cx);
-                } else if key == "]" {
+                } else if key == "]" && !self.is_ai_busy() {
                     self.rotate_darkroom_90(1, cx);
-                } else if key == "m" && self.darkroom_tab == DarkroomTab::Tone {
+                } else if key == "m" && self.darkroom_tab == DarkroomTab::Tone && !self.is_ai_busy() {
                     self.mask_tool_active = !self.mask_tool_active;
                     cx.notify();
                 }
@@ -2935,9 +3548,18 @@ impl AteljeApp {
     }
 
     pub fn handle_key_up(&mut self, event: &KeyUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.view == ViewMode::Darkroom && event.keystroke.key.as_str() == "space" && self.split_compare {
-            self.split_compare = false;
-            cx.notify();
+        if event.keystroke.key.as_str() == "space" {
+            if self.view == ViewMode::Darkroom && self.darkroom_hold_original {
+                self.darkroom_hold_original = false;
+                cx.notify();
+            } else if self.view == ViewMode::Cull
+                && self.cull_mode == CullMode::Overlay
+                && let Some(ov) = self.cull_overlay.as_mut()
+                && ov.show_challenger
+            {
+                ov.show_challenger = false;
+                cx.notify();
+            }
         }
     }
 }

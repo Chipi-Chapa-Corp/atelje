@@ -1,4 +1,5 @@
-use std::collections::VecDeque;
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::io::{Cursor, Read};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -219,6 +220,55 @@ impl MaskData {
         if self.inverted { 1.0 - val } else { val }
     }
 
+    pub fn new_for_image(img_w: u32, img_h: u32) -> Self {
+        let max_side = 768.0f32;
+        let sw = img_w.max(1) as f32;
+        let sh = img_h.max(1) as f32;
+        let scale = (max_side / sw.max(sh)).min(1.0);
+        let w = (sw * scale).round().clamp(64.0, max_side) as u32;
+        let h = (sh * scale).round().clamp(64.0, max_side) as u32;
+        Self {
+            width: w,
+            height: h,
+            alpha: vec![0; (w * h) as usize],
+            inverted: false,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        if self.inverted {
+            self.alpha.iter().all(|&a| a >= 250)
+        } else {
+            self.alpha.iter().all(|&a| a <= 5)
+        }
+    }
+
+    pub fn union_with(&mut self, other: &MaskData, add: bool) {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        if w == 0 || h == 0 {
+            return;
+        }
+        let target = if add ^ self.inverted { 255u8 } else { 0u8 };
+        for y in 0..h {
+            let v = (y as f32 + 0.5) / h as f32;
+            for x in 0..w {
+                let u = (x as f32 + 0.5) / w as f32;
+                let om = other.sample(u, v);
+                if om > 0.02 {
+                    let idx = y * w + x;
+                    let cur = self.alpha[idx] as f32;
+                    let next = if target == 255 {
+                        cur.max(om * 255.0)
+                    } else {
+                        cur * (1.0 - om)
+                    };
+                    self.alpha[idx] = next.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+
     pub fn paint_circle(&mut self, u: f32, v: f32, radius_norm: f32, add: bool) {
         let w = self.width as i32;
         let h = self.height as i32;
@@ -240,12 +290,104 @@ impl MaskData {
                 let dy = y as f32 - cy;
                 let d2 = dx * dx + dy * dy;
                 if d2 <= r2 {
-                    let edge = (1.0 - (d2.sqrt() / r)).clamp(0.0, 1.0);
+                    let dist = d2.sqrt();
+                    let cov = ((r - dist) / 1.5).clamp(0.0, 1.0);
                     let idx = (y * w + x) as usize;
                     let cur = self.alpha[idx] as f32;
-                    let mix = (edge * 2.2).clamp(0.0, 1.0);
-                    self.alpha[idx] = (cur * (1.0 - mix) + target as f32 * mix).round() as u8;
+                    let next = if target == 255 {
+                        cur.max(cov * 255.0)
+                    } else {
+                        cur * (1.0 - cov)
+                    };
+                    self.alpha[idx] = next.round().clamp(0.0, 255.0) as u8;
                 }
+            }
+        }
+    }
+
+    pub fn apply_selection_stroke(&mut self, points: &[(f32, f32)], radius_norm: f32, add: bool) {
+        if points.is_empty() || self.width == 0 || self.height == 0 {
+            return;
+        }
+        let w = self.width as f32;
+        let h = self.height as f32;
+        let r_px = (radius_norm * w.min(h)).max(3.0);
+
+        let mut min_u = f32::INFINITY;
+        let mut max_u = f32::NEG_INFINITY;
+        let mut min_v = f32::INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        let mut path_len = 0.0f32;
+        for (i, &(u, v)) in points.iter().enumerate() {
+            min_u = min_u.min(u);
+            max_u = max_u.max(u);
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+            if i > 0 {
+                let du = u - points[i - 1].0;
+                let dv = v - points[i - 1].1;
+                path_len += (du * du + dv * dv).sqrt();
+            }
+        }
+
+        let bbox_w = (max_u - min_u).max(0.0);
+        let bbox_h = (max_v - min_v).max(0.0);
+        let diag = (bbox_w * bbox_w + bbox_h * bbox_h).sqrt();
+        let end_gap = if points.len() >= 2 {
+            let a = points[0];
+            let b = *points.last().unwrap();
+            ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt()
+        } else {
+            1.0
+        };
+        let is_lasso_loop = points.len() >= 5
+            && diag > 0.035
+            && path_len > diag * 1.45
+            && end_gap < (diag * 0.60).max(0.06);
+
+        let target = if add ^ self.inverted { 255u8 } else { 0u8 };
+
+        if is_lasso_loop {
+            let poly: Vec<(f32, f32)> = points.iter().map(|&(u, v)| (u * w, v * h)).collect();
+            let y0 = (min_v * h).floor().max(0.0) as usize;
+            let y1 = (max_v * h).ceil().min(h - 1.0) as usize;
+            let iw = self.width as usize;
+            let mut xs = Vec::with_capacity(32);
+            for y in y0..=y1 {
+                let py = y as f32 + 0.5;
+                xs.clear();
+                let n = poly.len();
+                for i in 0..n {
+                    let (x1, y1p) = poly[i];
+                    let (x2, y2p) = poly[(i + 1) % n];
+                    if (y1p <= py && y2p > py) || (y2p <= py && y1p > py) {
+                        let t = (py - y1p) / (y2p - y1p);
+                        xs.push(x1 + t * (x2 - x1));
+                    }
+                }
+                xs.sort_by(|a, b| a.total_cmp(b));
+                for [xa_f, xb_f] in xs.as_chunks::<2>().0 {
+                    let xa = xa_f.floor().max(0.0) as usize;
+                    let xb = xb_f.ceil().min((iw - 1) as f32) as usize;
+                    for x in xa..=xb {
+                        self.alpha[y * iw + x] = target;
+                    }
+                }
+            }
+        } else {
+            let step = (r_px * 0.35).max(1.0);
+            for win in points.windows(2) {
+                let (u0, v0) = win[0];
+                let (u1, v1) = win[1];
+                let dist_px = (((u1 - u0) * w).powi(2) + ((v1 - v0) * h).powi(2)).sqrt();
+                let n = (dist_px / step).ceil().max(1.0) as usize;
+                for i in 0..=n {
+                    let t = i as f32 / n as f32;
+                    self.paint_circle(u0 + (u1 - u0) * t, v0 + (v1 - v0) * t, radius_norm, add);
+                }
+            }
+            if points.len() == 1 {
+                self.paint_circle(points[0].0, points[0].1, radius_norm, add);
             }
         }
     }
@@ -352,6 +494,18 @@ impl AiEditKind {
         }
     }
 
+    pub fn busy_label(self) -> &'static str {
+        match self {
+            Self::AutoFix => "Enhancing photo…",
+            Self::DeGlare => "Removing glare…",
+            Self::DeShadow => "Removing shadows…",
+            Self::AiLight => "Balancing light…",
+            Self::AiRefine => "Refining details…",
+            Self::AiDenoise => "Cleaning noise…",
+            Self::CustomPrompt => "Applying edit…",
+        }
+    }
+
     pub fn default_strength(self) -> f32 {
         match self {
             Self::AiLight => 0.90,
@@ -425,10 +579,30 @@ pub struct EditRecipe {
     #[serde(default)]
     pub erased_override: Option<PathBuf>,
     #[serde(default)]
+    pub ai_layers: Vec<AiEditLayer>,
+    #[serde(default, skip_serializing)]
     pub ai_edit: Option<AiEditLayer>,
 }
 
 impl EditRecipe {
+    pub fn normalize_ai_layers(&mut self) {
+        if let Some(legacy) = self.ai_edit.take()
+            && !self.ai_layers.iter().any(|l| l.result_path == legacy.result_path)
+        {
+            self.ai_layers.push(legacy);
+        }
+    }
+
+    pub fn active_ai_layers(&self) -> Vec<&AiEditLayer> {
+        let mut out: Vec<&AiEditLayer> = self.ai_layers.iter().collect();
+        if let Some(legacy) = &self.ai_edit
+            && !out.iter().any(|l| l.result_path == legacy.result_path)
+        {
+            out.push(legacy);
+        }
+        out
+    }
+
     pub fn is_identity(&self) -> bool {
         self.tone.is_identity()
             && !self.color_pick.is_active()
@@ -438,6 +612,7 @@ impl EditRecipe {
             && !self.crop_doc.has_crop()
             && self.crop_doc.doc_scan == DocScanMode::Off
             && self.erased_override.is_none()
+            && self.ai_layers.iter().all(|a| a.strength < 0.005)
             && self.ai_edit.as_ref().is_none_or(|a| a.strength < 0.005)
     }
 }
@@ -527,98 +702,250 @@ fn oklab_to_rgb(l_in: f32, a_in: f32, b_in: f32) -> (f32, f32, f32) {
     (linear_to_srgb(r), linear_to_srgb(g), linear_to_srgb(b))
 }
 
-/// Interactive color + edge-aware segmentation at normalized coordinates `(u, v)`.
-/// Produces a crisp, smooth anti-aliased object mask in < 6ms pure Rust.
-pub fn segment_at_point(src: &RgbaImage, u: f32, v: f32) -> MaskData {
-    let mw = 288u32.min(src.width().max(1));
-    let mh = ((mw as f32 * src.height() as f32 / src.width().max(1) as f32).round() as u32)
-        .clamp(64, 384);
-    let small = image::imageops::resize(src, mw, mh, image::imageops::FilterType::Triangle);
+#[derive(Copy, Clone)]
+struct GeoNode {
+    cost: f32,
+    idx: usize,
+}
 
-    let sx = ((u.clamp(0.0, 1.0)) * (mw - 1) as f32).round() as i32;
-    let sy = ((v.clamp(0.0, 1.0)) * (mh - 1) as f32).round() as i32;
-
-    // Seed color from 5x5 neighborhood around click point
-    let mut sr = 0.0f32;
-    let mut sg = 0.0f32;
-    let mut sb = 0.0f32;
-    let mut sc = 0.0f32;
-    for dy in -2..=2 {
-        for dx in -2..=2 {
-            let x = (sx + dx).clamp(0, mw as i32 - 1) as u32;
-            let y = (sy + dy).clamp(0, mh as i32 - 1) as u32;
-            let p = small.get_pixel(x, y);
-            sr += p[0] as f32;
-            sg += p[1] as f32;
-            sb += p[2] as f32;
-            sc += 1.0;
-        }
+impl PartialEq for GeoNode {
+    fn eq(&self, other: &Self) -> bool {
+        self.cost == other.cost && self.idx == other.idx
     }
-    sr /= sc;
-    sg /= sc;
-    sb /= sc;
+}
+
+impl Eq for GeoNode {}
+
+impl PartialOrd for GeoNode {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for GeoNode {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        other.cost.total_cmp(&self.cost)
+    }
+}
+
+/// Interactive OKLab + Sobel edge-barrier geodesic object segmentation at normalized `(u, v)`.
+/// Isolates objects cleanly even in low-light scenes (e.g., matte phone against dark background)
+/// without L1 diamond artifacts, and fills enclosed interior holes (camera lenses, specular dots).
+pub fn segment_at_point(src: &RgbaImage, u: f32, v: f32) -> MaskData {
+    let sw = src.width().max(1);
+    let sh = src.height().max(1);
+    let scale = (512.0 / sw.max(sh) as f32).min(1.0);
+    let mw = (sw as f32 * scale).round().clamp(64.0, 512.0) as u32;
+    let mh = (sh as f32 * scale).round().clamp(64.0, 512.0) as u32;
+    let small = image::imageops::resize(src, mw, mh, image::imageops::FilterType::Triangle);
 
     let w = mw as usize;
     let h = mh as usize;
-    let mut visited = vec![false; w * h];
-    let mut alpha = vec![0u8; w * h];
-    let mut q = VecDeque::new();
-    let start_idx = sy as usize * w + sx as usize;
-    visited[start_idx] = true;
-    alpha[start_idx] = 255;
-    q.push_back((sx, sy));
+    let n = w * h;
+    let sx = ((u.clamp(0.0, 1.0)) * (w - 1) as f32).round() as usize;
+    let sy = ((v.clamp(0.0, 1.0)) * (h - 1) as f32).round() as usize;
 
-    let max_pixels = (w * h * 42) / 100;
-    let mut count = 1usize;
+    let raw = small.as_raw();
+    let mut lab = vec![[0.0f32; 3]; n];
+    for (i, dst) in lab.iter_mut().enumerate() {
+        let p = i * 4;
+        let (l, a, b) = rgb_to_oklab(
+            raw[p] as f32 / 255.0,
+            raw[p + 1] as f32 / 255.0,
+            raw[p + 2] as f32 / 255.0,
+        );
+        *dst = [l, a, b];
+    }
 
-    while let Some((cx, cy)) = q.pop_front() {
-        if count >= max_pixels {
+    // Sobel edge gradient in perceptual OKLab (catches subtle specular/bezel edges even in dark scenes)
+    let mut edge = vec![0.0f32; n];
+    for y in 1..(h - 1) {
+        for x in 1..(w - 1) {
+            let mut mag2 = 0.0f32;
+            for c in 0..3 {
+                let weight = if c == 0 { 1.0 } else { 1.4 };
+                let tl = lab[(y - 1) * w + (x - 1)][c];
+                let tc = lab[(y - 1) * w + x][c];
+                let tr = lab[(y - 1) * w + (x + 1)][c];
+                let ml = lab[y * w + (x - 1)][c];
+                let mr = lab[y * w + (x + 1)][c];
+                let bl = lab[(y + 1) * w + (x - 1)][c];
+                let bc = lab[(y + 1) * w + x][c];
+                let br = lab[(y + 1) * w + (x + 1)][c];
+                let gx = (tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl);
+                let gy = (bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr);
+                let g = (gx * gx + gy * gy).sqrt() * 0.25 * weight;
+                mag2 += g * g;
+            }
+            edge[y * w + x] = mag2.sqrt();
+        }
+    }
+
+    // Seed OKLab mean & local texture std in 7x7 patch around click
+    let mut seed = [0.0f32; 3];
+    let mut cnt = 0.0f32;
+    let mut patch = Vec::with_capacity(49);
+    for dy in -3isize..=3 {
+        let yy = (sy as isize + dy).clamp(0, h as isize - 1) as usize;
+        for dx in -3isize..=3 {
+            let xx = (sx as isize + dx).clamp(0, w as isize - 1) as usize;
+            let v = lab[yy * w + xx];
+            seed[0] += v[0];
+            seed[1] += v[1];
+            seed[2] += v[2];
+            patch.push(v);
+            cnt += 1.0;
+        }
+    }
+    seed[0] /= cnt;
+    seed[1] /= cnt;
+    seed[2] /= cnt;
+
+    let lab_dist = |a: [f32; 3], b: [f32; 3]| -> f32 {
+        let dl = a[0] - b[0];
+        let da = (a[1] - b[1]) * 1.6;
+        let db = (a[2] - b[2]) * 1.6;
+        (dl * dl + da * da + db * db).sqrt()
+    };
+
+    let seed_var = (patch
+        .iter()
+        .map(|&v| lab_dist(v, seed).powi(2))
+        .sum::<f32>()
+        / cnt)
+        .sqrt()
+        .clamp(0.012, 0.09);
+
+    let max_color_seed = (0.095 + seed_var * 1.9).clamp(0.11, 0.24);
+    let edge_wall = (0.048 + seed_var * 0.7).clamp(0.055, 0.14);
+    let diag = ((w * w + h * h) as f32).sqrt().max(1.0);
+    let max_cost = 0.48f32;
+    let max_pixels = (n * 38) / 100;
+
+    let mut dist = vec![f32::INFINITY; n];
+    let mut heap = BinaryHeap::new();
+    let start_idx = sy * w + sx;
+    dist[start_idx] = 0.0;
+    heap.push(GeoNode {
+        cost: 0.0,
+        idx: start_idx,
+    });
+
+    let mut alpha = vec![0u8; n];
+    let mut selected = 0usize;
+    const NEIGHBORS: [(isize, isize, f32); 8] = [
+        (-1, 0, 1.0),
+        (1, 0, 1.0),
+        (0, -1, 1.0),
+        (0, 1, 1.0),
+        (-1, -1, std::f32::consts::SQRT_2),
+        (1, -1, std::f32::consts::SQRT_2),
+        (-1, 1, std::f32::consts::SQRT_2),
+        (1, 1, std::f32::consts::SQRT_2),
+    ];
+
+    while let Some(GeoNode { cost, idx }) = heap.pop() {
+        if cost > dist[idx] || cost > max_cost {
+            continue;
+        }
+        if alpha[idx] == 255 {
+            continue;
+        }
+        alpha[idx] = 255;
+        selected += 1;
+        if selected >= max_pixels {
             break;
         }
-        let cp = small.get_pixel(cx as u32, cy as u32);
-        for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+
+        let cx = (idx % w) as isize;
+        let cy = (idx / w) as isize;
+        let c_lab = lab[idx];
+        for &(dx, dy, step_len) in &NEIGHBORS {
             let nx = cx + dx;
             let ny = cy + dy;
-            if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+            if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize {
                 continue;
             }
             let nidx = ny as usize * w + nx as usize;
-            if visited[nidx] {
+            if alpha[nidx] == 255 {
                 continue;
             }
-            let np = small.get_pixel(nx as u32, ny as u32);
-            let dr_seed = np[0] as f32 - sr;
-            let dg_seed = np[1] as f32 - sg;
-            let db_seed = np[2] as f32 - sb;
-            let dist_seed = (dr_seed * dr_seed + dg_seed * dg_seed + db_seed * db_seed).sqrt();
-
-            let dr_step = np[0] as f32 - cp[0] as f32;
-            let dg_step = np[1] as f32 - cp[1] as f32;
-            let db_step = np[2] as f32 - cp[2] as f32;
-            let dist_step = (dr_step * dr_step + dg_step * dg_step + db_step * db_step).sqrt();
-
-            let spatial_r = (((nx - sx) as f32 / w as f32).powi(2)
-                + ((ny - sy) as f32 / h as f32).powi(2))
-            .sqrt();
-
-            if dist_seed < (78.0 - spatial_r * 35.0).max(38.0) && dist_step < 34.0 {
-                visited[nidx] = true;
-                alpha[nidx] = 255;
-                count += 1;
-                q.push_back((nx, ny));
+            let n_lab = lab[nidx];
+            let d_seed = lab_dist(n_lab, seed);
+            if d_seed > max_color_seed * 1.45 {
+                continue;
+            }
+            let d_step = lab_dist(n_lab, c_lab);
+            let e = edge[nidx].max(edge[idx] * 0.5);
+            if e > edge_wall && d_seed > max_color_seed * 0.55 {
+                continue;
+            }
+            let spatial = step_len / diag;
+            let step_cost = spatial * 0.45
+                + (d_step / max_color_seed) * 0.22 * step_len
+                + (d_seed / max_color_seed).powi(2) * 0.045 * step_len
+                + (e / edge_wall).powi(2) * 0.24 * step_len;
+            let next_cost = cost + step_cost;
+            if next_cost < dist[nidx] && next_cost <= max_cost {
+                dist[nidx] = next_cost;
+                heap.push(GeoNode {
+                    cost: next_cost,
+                    idx: nidx,
+                });
             }
         }
     }
 
-    // Tight morphological closing + soft 1px feather for sleek silhouette
+    // Fill enclosed interior holes (e.g. camera lenses or highlights inside a selected object)
+    let mut exterior = vec![false; n];
+    let mut bq = VecDeque::new();
+    for x in 0..w {
+        for &y in &[0, h - 1] {
+            let i = y * w + x;
+            if alpha[i] == 0 && !exterior[i] {
+                exterior[i] = true;
+                bq.push_back(i);
+            }
+        }
+    }
+    for y in 0..h {
+        for &x in &[0, w - 1] {
+            let i = y * w + x;
+            if alpha[i] == 0 && !exterior[i] {
+                exterior[i] = true;
+                bq.push_back(i);
+            }
+        }
+    }
+    while let Some(i) = bq.pop_front() {
+        let x = i % w;
+        let y = i / w;
+        for (dx, dy) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
+            let nx = x as isize + dx;
+            let ny = y as isize + dy;
+            if nx >= 0 && ny >= 0 && nx < w as isize && ny < h as isize {
+                let ni = ny as usize * w + nx as usize;
+                if alpha[ni] == 0 && !exterior[ni] {
+                    exterior[ni] = true;
+                    bq.push_back(ni);
+                }
+            }
+        }
+    }
+    for i in 0..n {
+        if !exterior[i] {
+            alpha[i] = 255;
+        }
+    }
+
+    // Crisp 1px morphological closing without blurry widening
     let closed = dilate_mask(&alpha, w, h, 1);
     let closed = erode_mask(&closed, w, h, 1);
-    let feathered = box_blur_mask(&closed, w, h, 1);
 
     MaskData {
         width: mw,
         height: mh,
-        alpha: feathered,
+        alpha: closed,
         inverted: false,
     }
 }
@@ -659,41 +986,22 @@ fn erode_mask(src: &[u8], w: usize, h: usize, r: i32) -> Vec<u8> {
     out
 }
 
-fn box_blur_mask(src: &[u8], w: usize, h: usize, r: i32) -> Vec<u8> {
-    let mut out = vec![0u8; w * h];
-    for y in 0..h as i32 {
-        for x in 0..w as i32 {
-            let mut sum = 0u32;
-            let mut cnt = 0u32;
-            for dy in -r..=r {
-                let yy = (y + dy).clamp(0, h as i32 - 1) as usize;
-                for dx in -r..=r {
-                    let xx = (x + dx).clamp(0, w as i32 - 1) as usize;
-                    sum += src[yy * w + xx] as u32;
-                    cnt += 1;
-                }
-            }
-            out[y as usize * w + x as usize] = (sum / cnt.max(1)) as u8;
-        }
-    }
-    out
-}
-
 /// Applies the full non-destructive EditRecipe onto `src` (RGB/RGBA) and returns processed RGBA.
 pub fn render_edited(
     src: &RgbaImage,
     recipe: &EditRecipe,
     overlay: Option<&RgbaImage>,
-    ai_layer: Option<&RgbaImage>,
+    ai_images: &HashMap<PathBuf, Arc<RgbaImage>>,
     show_mask_tint: Option<u32>,
 ) -> RgbaImage {
-    let base = if let (Some(ai_meta), Some(ai_img)) = (&recipe.ai_edit, ai_layer)
-        && ai_meta.strength > 0.005
-    {
-        blend_ai_layer(src, ai_img, ai_meta.strength.clamp(0.0, 1.0))
-    } else {
-        src.clone()
-    };
+    let mut base = src.clone();
+    for layer in recipe.active_ai_layers() {
+        if layer.strength > 0.005
+            && let Some(ai_img) = ai_images.get(&layer.result_path)
+        {
+            base = blend_ai_layer(&base, ai_img, layer.strength.clamp(0.0, 1.0));
+        }
+    }
 
     let mut img = match recipe.crop_doc.quarter_turns % 4 {
         1 => image::imageops::rotate90(&base),
@@ -875,29 +1183,47 @@ pub fn render_edited(
                     b = b + (bb - b) * op;
                 }
 
-                // Subtle translucent tint + razor-thin 1px anti-aliased hairline rim
+                // Silky anti-aliased mobile-style selection overlay: soft luminous fill + crisp 1.5px rim
                 if let (Some(tint_rgb), Some(mk)) = (show_mask_tint, mask) {
                     let tr = ((tint_rgb >> 16) & 0xFF) as f32 / 255.0;
                     let tg = ((tint_rgb >> 8) & 0xFF) as f32 / 255.0;
                     let tb = (tint_rgb & 0xFF) as f32 / 255.0;
-                    let du = 1.0 / w.max(1) as f32;
-                    let dv = 1.0 / h.max(1) as f32;
+                    let step_px = (w.max(h) as f32 / 900.0).clamp(0.75, 1.8);
+                    let du = step_px / w.max(1) as f32;
+                    let dv = step_px / h.max(1) as f32;
                     let m_c = mk.sample(u, v);
+                    let inside = ((m_c - 0.38) / 0.24).clamp(0.0, 1.0);
+                    let fill_a = inside * 0.26;
+                    r = r * (1.0 - fill_a) + (0.55 * tr + 0.45 * 0.56) * fill_a;
+                    g = g * (1.0 - fill_a) + (0.55 * tg + 0.45 * 0.72) * fill_a;
+                    b = b * (1.0 - fill_a) + (0.55 * tb + 0.45 * 1.0) * fill_a;
+
                     let m_l = mk.sample(u - du, v);
                     let m_r = mk.sample(u + du, v);
                     let m_u = mk.sample(u, v - dv);
                     let m_d = mk.sample(u, v + dv);
                     let grad = ((m_r - m_l).powi(2) + (m_d - m_u).powi(2)).sqrt();
-                    let band = (-((m_c - 0.5) / 0.14).powi(2)).exp();
-                    let fill_a = m_c * 0.14;
-                    r = r * (1.0 - fill_a) + tr * fill_a;
-                    g = g * (1.0 - fill_a) + tg * fill_a;
-                    b = b * (1.0 - fill_a) + tb * fill_a;
-                    let rim_a = (band * (grad * 5.0).clamp(0.0, 1.0) * 0.72).clamp(0.0, 0.72);
-                    if rim_a > 0.02 {
-                        r = r * (1.0 - rim_a) + 0.96 * rim_a;
-                        g = g * (1.0 - rim_a) + 0.96 * rim_a;
-                        b = b * (1.0 - rim_a) + 0.98 * rim_a;
+                    let rim = (grad * 1.45).clamp(0.0, 1.0);
+                    let halo = if m_c < 0.42 {
+                        let o_max = mk
+                            .sample(u - du * 1.9, v)
+                            .max(mk.sample(u + du * 1.9, v))
+                            .max(mk.sample(u, v - dv * 1.9))
+                            .max(mk.sample(u, v + dv * 1.9));
+                        ((o_max - 0.45) * 1.2).clamp(0.0, 0.35)
+                    } else {
+                        0.0
+                    };
+                    if halo > 0.01 {
+                        r *= 1.0 - halo;
+                        g *= 1.0 - halo;
+                        b *= 1.0 - halo;
+                    }
+                    if rim > 0.04 {
+                        let a = (rim * 0.90).clamp(0.0, 0.90);
+                        r = r * (1.0 - a) + 0.97 * a;
+                        g = g * (1.0 - a) + 0.98 * a;
+                        b = b * (1.0 - a) + 1.00 * a;
                     }
                 }
 
@@ -975,26 +1301,27 @@ fn edge_preserving_denoise(
         });
 
     let max_dim = w.max(h) as f32;
-    let r_luma = ((max_dim / 520.0).round() as isize).clamp(1, 3);
-    let r_chroma = ((max_dim / 240.0).round() as isize).clamp(2, 6);
-    let sigma_y = 10.0 + strength * 30.0;
-    let sigma_c = 18.0 + strength * 46.0;
+    let r_luma = ((max_dim / 440.0).round() as isize).clamp(1, 4);
+    let r_chroma = ((max_dim / 190.0).round() as isize).clamp(2, 8);
+    let sigma_y = 12.0 + strength * 34.0;
+    let sigma_c = 22.0 + strength * 58.0;
     let inv_2sy = 1.0 / (2.0 * sigma_y * sigma_y);
     let inv_2sc = 1.0 / (2.0 * sigma_c * sigma_c);
 
     // Separable edge-preserving bilateral pass (horizontal then vertical): O(r) instead of O(r^2),
     // giving identical physical smoothing radius at 640px preview, 1600px Darkroom, and 4000px export!
-    let sep_bilateral = |plane: &[f32], guide: &[f32], radius: isize, inv_2s: f32| -> Vec<f32> {
-        let mut tmp = vec![0.0f32; n];
-        let mut dst = vec![0.0f32; n];
-        tmp.par_chunks_mut(w).enumerate().for_each(|(row_y, out_row)| {
-            let off = row_y * w;
+    let sep_bilateral = |plane: &[f32], guide: &[f32], pw: usize, ph: usize, radius: isize, inv_2s: f32| -> Vec<f32> {
+        let pn = pw * ph;
+        let mut tmp = vec![0.0f32; pn];
+        let mut dst = vec![0.0f32; pn];
+        tmp.par_chunks_mut(pw).enumerate().for_each(|(row_y, out_row)| {
+            let off = row_y * pw;
             for (x, cell) in out_row.iter_mut().enumerate() {
                 let cg = guide[off + x];
                 let mut acc = 0.0f32;
                 let mut sw = 0.0f32;
                 for dx in -radius..=radius {
-                    let xx = (x as isize + dx).clamp(0, w as isize - 1) as usize;
+                    let xx = (x as isize + dx).clamp(0, pw as isize - 1) as usize;
                     let d = guide[off + xx] - cg;
                     let wgt = (-(d * d) * inv_2s).exp();
                     acc += plane[off + xx] * wgt;
@@ -1003,15 +1330,15 @@ fn edge_preserving_denoise(
                 *cell = acc / sw.max(1e-5);
             }
         });
-        dst.par_chunks_mut(w).enumerate().for_each(|(row_y, out_row)| {
-            let off = row_y * w;
+        dst.par_chunks_mut(pw).enumerate().for_each(|(row_y, out_row)| {
+            let off = row_y * pw;
             for (x, cell) in out_row.iter_mut().enumerate() {
                 let cg = guide[off + x];
                 let mut acc = 0.0f32;
                 let mut sw = 0.0f32;
                 for dy in -radius..=radius {
-                    let yy = (row_y as isize + dy).clamp(0, h as isize - 1) as usize;
-                    let idx = yy * w + x;
+                    let yy = (row_y as isize + dy).clamp(0, ph as isize - 1) as usize;
+                    let idx = yy * pw + x;
                     let d = guide[idx] - cg;
                     let wgt = (-(d * d) * inv_2s).exp();
                     acc += tmp[idx] * wgt;
@@ -1023,15 +1350,59 @@ fn edge_preserving_denoise(
         dst
     };
 
-    let mut y_clean = sep_bilateral(&y_ch, &y_ch, r_luma, inv_2sy);
-    if strength > 0.35 {
-        y_clean = sep_bilateral(&y_clean, &y_clean, r_luma, inv_2sy * 1.35);
+    let mut y_clean = sep_bilateral(&y_ch, &y_ch, w, h, r_luma, inv_2sy);
+    if strength > 0.25 {
+        y_clean = sep_bilateral(&y_clean, &y_ch, w, h, r_luma, inv_2sy * 1.45);
     }
-    let cb_clean = sep_bilateral(&cb_ch, &y_ch, r_chroma, inv_2sc);
-    let cr_clean = sep_bilateral(&cr_ch, &y_ch, r_chroma, inv_2sc);
 
-    let y_mix = (strength * 0.86).clamp(0.0, 0.90);
-    let c_mix = (strength * 1.15).clamp(0.0, 0.96);
+    // 2-scale luma-guided chroma denoiser: crushes low-frequency purple/green night color blotches
+    // while locking strictly to luma edges (zero color bleed, 100% exact global color fidelity!).
+    let mut cb_clean = sep_bilateral(&cb_ch, &y_ch, w, h, r_chroma, inv_2sc);
+    let mut cr_clean = sep_bilateral(&cr_ch, &y_ch, w, h, r_chroma, inv_2sc);
+    if w >= 64 && h >= 64 && strength > 0.20 {
+        let hw = (w / 2).max(1);
+        let hh = (h / 2).max(1);
+        let downsample = |src_p: &[f32]| -> Vec<f32> {
+            let mut out = vec![0.0f32; hw * hh];
+            for yy in 0..hh {
+                let sy0 = (yy * 2).min(h - 1);
+                let sy1 = (sy0 + 1).min(h - 1);
+                for xx in 0..hw {
+                    let sx0 = (xx * 2).min(w - 1);
+                    let sx1 = (sx0 + 1).min(w - 1);
+                    out[yy * hw + xx] = 0.25
+                        * (src_p[sy0 * w + sx0]
+                            + src_p[sy0 * w + sx1]
+                            + src_p[sy1 * w + sx0]
+                            + src_p[sy1 * w + sx1]);
+                }
+            }
+            out
+        };
+        let y_half = downsample(&y_ch);
+        let cb_half = downsample(&cb_clean);
+        let cr_half = downsample(&cr_clean);
+        let r_half = (r_chroma).clamp(2, 7);
+        let cb_h2 = sep_bilateral(&cb_half, &y_half, hw, hh, r_half, inv_2sc * 0.85);
+        let cr_h2 = sep_bilateral(&cr_half, &y_half, hw, hh, r_half, inv_2sc * 0.85);
+        let coarse_mix = ((strength - 0.15) * 0.85).clamp(0.0, 0.72);
+        cb_clean
+            .par_chunks_mut(w)
+            .zip(cr_clean.par_chunks_mut(w))
+            .enumerate()
+            .for_each(|(y, (cb_row, cr_row))| {
+                let hy = (y / 2).min(hh - 1);
+                for x in 0..w {
+                    let hx = (x / 2).min(hw - 1);
+                    let hi = hy * hw + hx;
+                    cb_row[x] = cb_row[x] * (1.0 - coarse_mix) + cb_h2[hi] * coarse_mix;
+                    cr_row[x] = cr_row[x] * (1.0 - coarse_mix) + cr_h2[hi] * coarse_mix;
+                }
+            });
+    }
+
+    let y_mix = (strength * 0.88).clamp(0.0, 0.92);
+    let c_mix = (strength * 1.25).clamp(0.0, 0.98);
 
     let mut out = vec![255u8; n * 4];
     out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
@@ -1522,6 +1893,7 @@ struct WarmGenParams<'a> {
     key: SdServerKey,
     ref_img: &'a RgbaImage,
     prompt: &'a str,
+    action_label: &'a str,
     w: u32,
     h: u32,
     steps: u32,
@@ -1529,11 +1901,70 @@ struct WarmGenParams<'a> {
     on_progress: &'a (dyn Fn(AiProgress) + Send + Sync),
 }
 
+pub fn parse_sd_server_progress(
+    st: &serde_json::Value,
+    action_label: &str,
+    default_steps: u32,
+    elapsed_secs: f32,
+    prev_frac: f32,
+) -> AiProgress {
+    let prog = st.get("progress");
+    let stage_raw = prog
+        .and_then(|p| p.get("stage"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let completed = prog
+        .and_then(|p| p.get("completed").or_else(|| p.get("step")))
+        .or_else(|| st.pointer("/preview/step"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    let total = prog
+        .and_then(|p| p.get("total").or_else(|| p.get("steps")))
+        .or_else(|| st.pointer("/preview/total_steps"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(default_steps as u64)
+        .max(1) as u32;
+
+    let time_curve = |start: f32, span: f32, tau: f32| -> f32 {
+        start + span * (1.0 - (-elapsed_secs.max(0.0) / tau).exp())
+    };
+
+    let (stage, raw_frac) = if stage_raw.contains("decode") || stage_raw.contains("saving") {
+        ("Finishing image…".to_string(), time_curve(0.90, 0.06, 2.5))
+    } else if stage_raw.contains("load") || stage_raw.contains("queue") {
+        ("Preparing engine…".to_string(), time_curve(0.08, 0.10, 4.0))
+    } else if stage_raw.contains("prompt") || stage_raw.contains("condition") || stage_raw.contains("text") {
+        ("Understanding scene…".to_string(), time_curve(0.16, 0.18, 5.0))
+    } else if stage_raw.contains("encode") && !stage_raw.contains("prompt") {
+        ("Reading image…".to_string(), time_curve(0.12, 0.10, 3.0))
+    } else if completed > 0 {
+        let step_ratio = (completed.min(total) as f32) / (total as f32);
+        let frac = 0.34 + step_ratio * 0.56;
+        let lbl = if completed >= total {
+            "Finishing image…".to_string()
+        } else {
+            action_label.to_string()
+        };
+        (lbl, frac)
+    } else if stage_raw.contains("sampl") || stage_raw.contains("generat") || stage_raw.contains("denois") {
+        (action_label.to_string(), time_curve(0.32, 0.48, 16.0))
+    } else {
+        (action_label.to_string(), time_curve(0.14, 0.72, 18.0))
+    };
+
+    AiProgress {
+        stage,
+        fraction: raw_frac.max(prev_frac).clamp(0.05, 0.96),
+    }
+}
+
 fn run_flux2_via_warm_server(params: WarmGenParams<'_>) -> Result<Option<RgbaImage>> {
     let WarmGenParams {
         key,
         ref_img,
         prompt,
+        action_label,
         w,
         h,
         steps,
@@ -1570,8 +2001,8 @@ fn run_flux2_via_warm_server(params: WarmGenParams<'_>) -> Result<Option<RgbaIma
     });
 
     on_progress(AiProgress {
-        stage: format!("Denoising 0/{steps}…"),
-        fraction: 0.18,
+        stage: action_label.to_string(),
+        fraction: 0.12,
     });
 
     let client = reqwest::blocking::Client::builder()
@@ -1596,6 +2027,7 @@ fn run_flux2_via_warm_server(params: WarmGenParams<'_>) -> Result<Option<RgbaIma
     let cancel_url = format!("http://127.0.0.1:{port}/sdcpp/v1/jobs/{job_id}/cancel");
     let mut cancel_sent = false;
     let started = Instant::now();
+    let mut last_frac = 0.12f32;
 
     loop {
         if cancel.is_cancelled() && !cancel_sent {
@@ -1609,30 +2041,15 @@ fn run_flux2_via_warm_server(params: WarmGenParams<'_>) -> Result<Option<RgbaIma
             .bytes()?;
         let st: serde_json::Value = serde_json::from_slice(&st_bytes)?;
         let status = st.get("status").and_then(|v| v.as_str()).unwrap_or("");
-        if let Some(prog) = st.get("progress") {
-            let step = prog.get("step").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let total = prog
-                .get("steps")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(steps as u64)
-                .max(1) as u32;
-            let frac = 0.18 + (step.min(total) as f32 / total as f32) * 0.72;
-            let stage = if step >= total {
-                "Decoding image…".to_string()
-            } else {
-                format!("Denoising {step}/{total}…")
-            };
-            on_progress(AiProgress {
-                stage,
-                fraction: frac,
-            });
-        } else {
-            let elapsed_frac = (started.elapsed().as_secs_f32() / 12.0).min(0.85);
-            on_progress(AiProgress {
-                stage: "Denoising…".into(),
-                fraction: 0.18 + elapsed_frac * 0.70,
-            });
-        }
+        let prog = parse_sd_server_progress(
+            &st,
+            action_label,
+            steps,
+            started.elapsed().as_secs_f32(),
+            last_frac,
+        );
+        last_frac = prog.fraction;
+        on_progress(prog);
 
         match status {
             "completed" => {
@@ -2260,44 +2677,49 @@ pub fn ai_cache_path(
 }
 
 /// Parses a single `sd-cli` stdout/stderr line into a clean `(stage, fraction)` update.
-pub fn parse_sd_cli_progress_line(line: &str, expected_steps: u32) -> Option<AiProgress> {
+pub fn parse_sd_cli_progress_line(
+    line: &str,
+    expected_steps: u32,
+    action_label: &str,
+) -> Option<AiProgress> {
     let l = line.trim();
     if l.is_empty() {
         return None;
     }
-    if l.contains("loaded Vulkan backend") {
+    if l.contains("loaded Vulkan backend") || l.contains("loaded ROCm") {
         return Some(AiProgress {
-            stage: "Initializing Vulkan…".into(),
-            fraction: 0.06,
+            stage: "Preparing engine…".into(),
+            fraction: 0.08,
         });
     }
     if l.contains("using VAE") {
         return Some(AiProgress {
-            stage: "Encoding image…".into(),
-            fraction: 0.12,
+            stage: "Reading image…".into(),
+            fraction: 0.14,
         });
     }
     if l.contains("vae_encode completed") {
         return Some(AiProgress {
-            stage: "Encoding prompt…".into(),
-            fraction: 0.22,
+            stage: "Understanding scene…".into(),
+            fraction: 0.24,
         });
     }
     if l.contains("encode_prompt completed") {
         return Some(AiProgress {
-            stage: "Loading diffusion model…".into(),
+            stage: action_label.to_string(),
             fraction: 0.34,
         });
     }
     if l.contains("sampling started:") {
+        let _ = expected_steps;
         return Some(AiProgress {
-            stage: format!("Denoising 0/{expected_steps}…"),
+            stage: action_label.to_string(),
             fraction: 0.38,
         });
     }
     if l.contains("sample completed") {
         return Some(AiProgress {
-            stage: "Decoding image…".into(),
+            stage: "Finishing image…".into(),
             fraction: 0.90,
         });
     }
@@ -2307,7 +2729,6 @@ pub fn parse_sd_cli_progress_line(line: &str, expected_steps: u32) -> Option<AiP
             fraction: 0.95,
         });
     }
-    // Step progress bar: "|============>    | 2/4 - 1.02s/it"
     if l.starts_with('|')
         && l.contains("s/it")
         && let Some((_, tail)) = l.rsplit_once('|')
@@ -2319,7 +2740,7 @@ pub fn parse_sd_cli_progress_line(line: &str, expected_steps: u32) -> Option<AiP
         {
             let frac = 0.38 + (cur.min(tot) as f32 / tot as f32) * 0.52;
             return Some(AiProgress {
-                stage: format!("Denoising {cur}/{tot}…"),
+                stage: action_label.to_string(),
                 fraction: frac,
             });
         }
@@ -2330,6 +2751,7 @@ pub fn parse_sd_cli_progress_line(line: &str, expected_steps: u32) -> Option<AiP
 fn run_sd_cli_streaming(
     mut cmd: Command,
     expected_steps: u32,
+    action_label: &str,
     cancel: &AiCancelToken,
     on_progress: &(dyn Fn(AiProgress) + Send + Sync),
 ) -> Result<bool> {
@@ -2384,7 +2806,8 @@ fn run_sd_cli_streaming(
     let status = loop {
         for (_, rx) in &handles {
             while let Ok(line) = rx.try_recv() {
-                if let Some(mut prog) = parse_sd_cli_progress_line(&line, expected_steps)
+                if let Some(mut prog) =
+                    parse_sd_cli_progress_line(&line, expected_steps, action_label)
                     && prog.fraction >= last_frac - 0.01
                 {
                     last_frac = prog.fraction.max(last_frac);
@@ -2410,7 +2833,7 @@ fn run_sd_cli_streaming(
     for (h, rx) in handles {
         let _ = h.join();
         while let Ok(line) = rx.try_recv() {
-            if let Some(prog) = parse_sd_cli_progress_line(&line, expected_steps)
+            if let Some(prog) = parse_sd_cli_progress_line(&line, expected_steps, action_label)
                 && prog.fraction >= last_frac
             {
                 last_frac = prog.fraction;
@@ -2561,9 +2984,10 @@ pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<AiRunOutcome> {
         .unwrap_or(0);
     let tmp_final = out_dir.join(format!("_{tag}_tmp_{nonce}.png"));
 
+    let action_label = kind.busy_label();
     on_progress(AiProgress {
-        stage: "Preparing image…".into(),
-        fraction: 0.03,
+        stage: action_label.into(),
+        fraction: 0.04,
     });
 
     let crop_rect = mask.and_then(|m| compute_mask_crop_rect(src_img.width(), src_img.height(), m));
@@ -2605,6 +3029,7 @@ pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<AiRunOutcome> {
             key,
             ref_img: &resized,
             prompt,
+            action_label,
             w,
             h,
             steps,
@@ -2683,7 +3108,7 @@ pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<AiRunOutcome> {
             cmd.arg("--offload-to-cpu");
         }
 
-        let finished = run_sd_cli_streaming(cmd, steps, cancel, on_progress);
+        let finished = run_sd_cli_streaming(cmd, steps, action_label, cancel, on_progress);
         let _ = std::fs::remove_file(&ref_png);
         if !finished? {
             let _ = std::fs::remove_file(&raw_out);
@@ -3085,7 +3510,7 @@ fn run_flux_fill_erase(
     {
         cmd.args(["--lora-model-dir", &lora_dir.to_string_lossy()]);
     }
-    let finished = run_sd_cli_streaming(cmd, 16, cancel, on_progress);
+    let finished = run_sd_cli_streaming(cmd, 16, "Erasing selection…", cancel, on_progress);
     let _ = std::fs::remove_file(&init_png);
     let _ = std::fs::remove_file(&mask_png);
     if !finished? {
@@ -3235,8 +3660,9 @@ mod tests {
         for p in img.pixels_mut() {
             *p = Rgba([50, 55, 60, 255]);
         }
+        let empty_ai = HashMap::new();
         let recipe = EditRecipe::default();
-        let out = render_edited(&img, &recipe, None, None, None);
+        let out = render_edited(&img, &recipe, None, &empty_ai, None);
         assert_eq!(out.get_pixel(10, 10), img.get_pixel(10, 10));
 
         let mut masked = recipe;
@@ -3253,13 +3679,13 @@ mod tests {
             alpha,
             inverted: false,
         });
-        let out_m = render_edited(&img, &masked, None, None, None);
+        let out_m = render_edited(&img, &masked, None, &empty_ai, None);
         assert_eq!(out_m.get_pixel(4, 10)[0], 50);
         assert!(out_m.get_pixel(24, 10)[0] > 60);
     }
 
     #[test]
-    fn segment_at_point_isolates_distinct_foreground_region() {
+    fn segment_at_point_isolates_distinct_and_dark_rimmed_objects() {
         let mut img = RgbaImage::new(64, 64);
         for y in 0..64 {
             for x in 0..64 {
@@ -3273,6 +3699,53 @@ mod tests {
         let mask = segment_at_point(&img, 0.5, 0.5);
         assert!(mask.sample(0.5, 0.5) > 0.8);
         assert!(mask.sample(0.05, 0.05) < 0.2);
+
+        // Dark matte phone (RGB 38,40,46) with bright rim on dark foliage (RGB 18,22,16)
+        let mut dark = RgbaImage::new(128, 128);
+        for y in 0..128 {
+            for x in 0..128 {
+                let in_phone = (44..84).contains(&x) && (24..104).contains(&y);
+                let on_rim = in_phone && (x == 44 || x == 83 || y == 24 || y == 103);
+                let is_lens = (50..58).contains(&x) && (32..40).contains(&y);
+                let px = if on_rim {
+                    Rgba([95, 98, 108, 255])
+                } else if is_lens {
+                    Rgba([14, 14, 16, 255])
+                } else if in_phone {
+                    Rgba([38, 40, 46, 255])
+                } else {
+                    Rgba([18, 22, 16, 255])
+                };
+                dark.put_pixel(x, y, px);
+            }
+        }
+        let phone_mask = segment_at_point(&dark, 0.5, 0.5);
+        assert!(phone_mask.sample(0.5, 0.5) > 0.9, "phone center should be selected");
+        assert!(phone_mask.sample(54.0 / 128.0, 36.0 / 128.0) > 0.9, "camera lens hole should fill");
+        assert!(phone_mask.sample(0.1, 0.1) < 0.1, "dark background must not bleed");
+    }
+
+    #[test]
+    fn selection_lasso_loop_fills_and_subtracts_cleanly() {
+        let mut mask = MaskData::new_for_image(200, 200);
+        let mut ring = Vec::new();
+        for i in 0..=24 {
+            let a = (i as f32 / 24.0) * std::f32::consts::TAU;
+            ring.push((0.5 + 0.25 * a.cos(), 0.5 + 0.25 * a.sin()));
+        }
+        mask.apply_selection_stroke(&ring, 0.02, true);
+        assert!(mask.sample(0.5, 0.5) > 0.9, "lasso loop must fill center");
+        assert!(mask.sample(0.05, 0.05) < 0.1, "outside lasso stays empty");
+
+        // Subtract inner circle
+        let mut inner = Vec::new();
+        for i in 0..=24 {
+            let a = (i as f32 / 24.0) * std::f32::consts::TAU;
+            inner.push((0.5 + 0.08 * a.cos(), 0.5 + 0.08 * a.sin()));
+        }
+        mask.apply_selection_stroke(&inner, 0.02, false);
+        assert!(mask.sample(0.5, 0.5) < 0.1, "inner subtract should clear center");
+        assert!(mask.sample(0.66, 0.5) > 0.9, "outer ring stays selected");
     }
 
     #[test]
@@ -3301,7 +3774,7 @@ mod tests {
         assert!(red.r > 190 && red.b < 60);
         let mut recipe = EditRecipe::default();
         recipe.color_pick.picked_colors.push(red);
-        let out = render_edited(&img, &recipe, None, None, None);
+        let out = render_edited(&img, &recipe, None, &HashMap::new(), None);
         let p_red = out.get_pixel(10, 10);
         let p_blue = out.get_pixel(30, 10);
         // Red stays vivid, blue turns grayscale (R ≈ G ≈ B)
@@ -3314,7 +3787,7 @@ mod tests {
         let img = RgbaImage::new(30, 12);
         let mut recipe = EditRecipe::default();
         recipe.crop_doc.quarter_turns = 1;
-        let out = render_edited(&img, &recipe, None, None, None);
+        let out = render_edited(&img, &recipe, None, &HashMap::new(), None);
         assert_eq!((out.width(), out.height()), (12, 30));
     }
 
@@ -3324,7 +3797,7 @@ mod tests {
         let mut recipe = EditRecipe::default();
         recipe.crop_doc.crop_rect = [0.25, 0.25, 0.75, 0.75];
         assert!(!recipe.is_identity());
-        let out = render_edited(&img, &recipe, None, None, None);
+        let out = render_edited(&img, &recipe, None, &HashMap::new(), None);
         assert_eq!((out.width(), out.height()), (50, 40));
     }
 
@@ -3374,33 +3847,63 @@ mod tests {
     }
 
     #[test]
-    fn ai_layer_strength_blends_cleanly_in_render_edited() {
+    fn ai_layers_stack_and_remove_independently_in_render_edited() {
         let src = RgbaImage::from_pixel(16, 16, Rgba([40, 40, 40, 255]));
-        let ai = RgbaImage::from_pixel(16, 16, Rgba([200, 200, 200, 255]));
-        let recipe = EditRecipe {
-            ai_edit: Some(AiEditLayer {
-                kind: AiEditKind::DeShadow,
-                label: "De-shadow".into(),
-                result_path: PathBuf::from("dummy.png"),
-                strength: 0.5,
-            }),
+        let ai1 = Arc::new(RgbaImage::from_pixel(16, 16, Rgba([200, 200, 200, 255])));
+        let ai2 = Arc::new(RgbaImage::from_pixel(16, 16, Rgba([100, 160, 220, 255])));
+        let p1 = PathBuf::from("layer1.png");
+        let p2 = PathBuf::from("layer2.png");
+        let mut map = HashMap::new();
+        map.insert(p1.clone(), ai1);
+        map.insert(p2.clone(), ai2);
+
+        let mut recipe = EditRecipe {
+            ai_layers: vec![
+                AiEditLayer {
+                    kind: AiEditKind::AiLight,
+                    label: "AI Light".into(),
+                    result_path: p1.clone(),
+                    strength: 0.5,
+                },
+                AiEditLayer {
+                    kind: AiEditKind::DeGlare,
+                    label: "De-glare".into(),
+                    result_path: p2.clone(),
+                    strength: 1.0,
+                },
+            ],
             ..Default::default()
         };
         assert!(!recipe.is_identity());
-        let mid = render_edited(&src, &recipe, None, Some(&ai), None);
-        assert!((mid.get_pixel(8, 8)[0] as i32 - 120).abs() <= 2);
+        let stacked = render_edited(&src, &recipe, None, &map, None);
+        assert_eq!(stacked.get_pixel(8, 8).0, [100, 160, 220, 255]);
+
+        // Removing the second layer keeps the first AI Light layer intact!
+        recipe.ai_layers.retain(|l| l.kind != AiEditKind::DeGlare);
+        let remaining = render_edited(&src, &recipe, None, &map, None);
+        assert!((remaining.get_pixel(8, 8)[0] as i32 - 120).abs() <= 2);
     }
 
     #[test]
-    fn parses_real_sd_cli_progress_lines_monotonically() {
-        let p1 = parse_sd_cli_progress_line("[I] vae_encode completed in 355ms", 4).unwrap();
-        let p2 = parse_sd_cli_progress_line("[I] encode_prompt completed in 1.15s", 4).unwrap();
-        let p3 = parse_sd_cli_progress_line("|=============>  | 2/4 - 1.02s/it", 4).unwrap();
-        let p4 = parse_sd_cli_progress_line("|================| 4/4 - 2.34s/it", 4).unwrap();
-        let p5 = parse_sd_cli_progress_line("[I] vae_decode completed in 754ms", 4).unwrap();
+    fn parses_real_sd_server_and_sd_cli_progress_monotonically() {
+        let j0 = serde_json::json!({"status":"running","progress":{"stage":"encoding_prompt","completed":0,"total":1}});
+        let j1 = serde_json::json!({"status":"running","progress":{"stage":"sampling","completed":2,"total":4}});
+        let j2 = serde_json::json!({"status":"running","progress":{"stage":"decoding","completed":1,"total":1}});
+        let s0 = parse_sd_server_progress(&j0, "Balancing light…", 4, 2.0, 0.12);
+        let s1 = parse_sd_server_progress(&j1, "Balancing light…", 4, 8.0, s0.fraction);
+        let s2 = parse_sd_server_progress(&j2, "Balancing light…", 4, 15.0, s1.fraction);
+        assert!(s0.fraction < s1.fraction && s1.fraction < s2.fraction);
+        assert!(!s1.stage.contains("Denois"), "must never confuse user with Denoising label");
+        assert_eq!(s1.stage, "Balancing light…");
+
+        let p1 = parse_sd_cli_progress_line("[I] vae_encode completed in 355ms", 4, "Balancing light…").unwrap();
+        let p2 = parse_sd_cli_progress_line("[I] encode_prompt completed in 1.15s", 4, "Balancing light…").unwrap();
+        let p3 = parse_sd_cli_progress_line("|=============>  | 2/4 - 1.02s/it", 4, "Balancing light…").unwrap();
+        let p4 = parse_sd_cli_progress_line("|================| 4/4 - 2.34s/it", 4, "Balancing light…").unwrap();
+        let p5 = parse_sd_cli_progress_line("[I] vae_decode completed in 754ms", 4, "Balancing light…").unwrap();
         assert!(p1.fraction < p2.fraction && p2.fraction < p3.fraction);
         assert!(p3.fraction < p4.fraction && p4.fraction < p5.fraction);
-        assert!(p3.stage.contains("2/4"));
+        assert_eq!(p3.stage, "Balancing light…");
     }
 
     #[test]

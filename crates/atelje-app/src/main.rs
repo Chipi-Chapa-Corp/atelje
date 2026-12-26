@@ -130,6 +130,18 @@ fn main() -> Result<()> {
 
     let app = gpui_platform::application().with_assets(AteljeAssets);
     app.run(move |cx| {
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                atelje_core::shutdown_ai_server();
+                cx.quit();
+            }
+        })
+        .detach();
+        cx.on_app_quit(|_| async {
+            atelje_core::shutdown_ai_server();
+        })
+        .detach();
+
         let bounds = Bounds::centered(
             None,
             Size {

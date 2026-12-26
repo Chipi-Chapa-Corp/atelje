@@ -186,6 +186,55 @@ pub fn cosine_sim(a: &[f32; DESCRIPTOR_DIM], b: &[f32; DESCRIPTOR_DIM]) -> f32 {
     a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
 }
 
+/// Shift-tolerant similarity allowing ±1 cell (±12.5% frame pan/tilt) on the 8×8 structural grid.
+/// Recovers handheld burst shots where the camera shifted or the subject hopped slightly.
+pub fn shift_tolerant_sim(a: &[f32; DESCRIPTOR_DIM], b: &[f32; DESCRIPTOR_DIM]) -> f32 {
+    let mut best = cosine_sim(a, b);
+    let mut cdot = 0.0f32;
+    let mut cna = 0.0f32;
+    let mut cnb = 0.0f32;
+    for k in 64..DESCRIPTOR_DIM {
+        cdot += a[k] * b[k];
+        cna += a[k] * a[k];
+        cnb += b[k] * b[k];
+    }
+    let c_sim = cdot / (cna * cnb).sqrt().max(1e-6);
+
+    for dy in -1isize..=1 {
+        for dx in -1isize..=1 {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let mut dot = 0.0f32;
+            let mut na = 0.0f32;
+            let mut nb = 0.0f32;
+            for y in 0..8isize {
+                let yy = y + dy;
+                if !(0..8).contains(&yy) {
+                    continue;
+                }
+                for x in 0..8isize {
+                    let xx = x + dx;
+                    if !(0..8).contains(&xx) {
+                        continue;
+                    }
+                    let va = a[(y * 8 + x) as usize];
+                    let vb = b[(yy * 8 + xx) as usize];
+                    dot += va * vb;
+                    na += va * va;
+                    nb += vb * vb;
+                }
+            }
+            let l_sim = dot / (na * nb).sqrt().max(1e-6);
+            let combined = 0.80 * l_sim + 0.20 * c_sim;
+            if combined > best {
+                best = combined;
+            }
+        }
+    }
+    best
+}
+
 pub fn build_stacks(
     photos: &mut [PhotoItem],
     descriptors: &[[f32; DESCRIPTOR_DIM]],
@@ -220,10 +269,16 @@ pub fn build_stacks(
             if aspect_diff > 0.25 {
                 continue;
             }
-            let sim = cosine_sim(&descriptors[i], &descriptors[j]);
             let dt = photos[i].modified_secs.abs_diff(photos[j].modified_secs);
-            let effective_thresh = if dt <= 15 {
-                (threshold - 0.06).max(0.72)
+            let sim = if dt <= 30 {
+                shift_tolerant_sim(&descriptors[i], &descriptors[j])
+            } else {
+                cosine_sim(&descriptors[i], &descriptors[j])
+            };
+            let effective_thresh = if dt <= 4 {
+                (threshold - 0.10).max(0.76)
+            } else if dt <= 20 {
+                (threshold - 0.06).max(0.79)
             } else {
                 threshold
             };
@@ -313,5 +368,34 @@ mod tests {
         assert_eq!(stacks[0].photo_indices, vec![1, 0]);
         assert_eq!(stacks[0].best_idx, 1);
         assert_eq!(stacks[1].photo_indices, vec![2]);
+    }
+
+    #[test]
+    fn shift_tolerant_sim_groups_handheld_panned_burst() {
+        // High-contrast snow mound (bottom) + dark pavement (top) shifted vertically by ~12%
+        let make_scene = |horizon_y: u32, bird_x: u32| -> RgbImage {
+            let mut img = RgbImage::new(64, 64);
+            for y in 0..64u32 {
+                for x in 0..64u32 {
+                    let is_bird = x.abs_diff(bird_x) < 5 && y.abs_diff(horizon_y + 10) < 4;
+                    let px = if is_bird {
+                        image::Rgb([20, 22, 26])
+                    } else if y < horizon_y {
+                        image::Rgb([70, 62, 54])
+                    } else {
+                        image::Rgb([238, 240, 244])
+                    };
+                    img.put_pixel(x, y, px);
+                }
+            }
+            img
+        };
+        let d0 = analyze_thumbnail(&make_scene(24, 30)).descriptor;
+        let d1 = analyze_thumbnail(&make_scene(32, 34)).descriptor;
+        let sh = shift_tolerant_sim(&d0, &d1);
+        assert!(sh > 0.85, "panned burst similarity too low: {sh:.3}");
+        let mut photos = vec![dummy_photo(0, 100, 0.7), dummy_photo(1, 102, 0.8)];
+        let stacks = build_stacks(&mut photos, &[d0, d1], 0.87);
+        assert_eq!(stacks.len(), 1, "panned 2-sec burst must cluster into 1 stack");
     }
 }

@@ -679,6 +679,7 @@ impl AteljeApp {
                 } else {
                     None
                 };
+                let show_trim = quick.is_none() && dropped_n > 0;
                 el.when_some(quick, |row, (quick_label, _)| {
                     row.child(
                         div()
@@ -700,6 +701,30 @@ impl AteljeApp {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(t.on_tertiary_container())
                                     .child(quick_label),
+                            ),
+                    )
+                })
+                .when(show_trim, |row| {
+                    row.child(
+                        div()
+                            .id("cull-trim-btn")
+                            .on_click(cx.listener(|this, _, _, cx| this.apply_cull_moves(cx)))
+                            .cursor_pointer()
+                            .h(px(44.))
+                            .px(px(18.))
+                            .rounded_full()
+                            .bg(t.error_container())
+                            .hover(|s| s.opacity(0.92))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(icon("icons/trash.svg", px(18.), t.on_error_container()))
+                            .child(
+                                div()
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.on_error_container())
+                                    .child(format!("Trim {dropped_n}")),
                             ),
                     )
                 })
@@ -1305,8 +1330,8 @@ impl AteljeApp {
                         )
                         .child(
                             div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::BOLD)
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.on_surface_variant())
                                 .child(format!(
                                     "Grouping bursts {} / {}",
@@ -1475,7 +1500,7 @@ impl AteljeApp {
                                         img(render_img)
                                             .size_full()
                                             .rounded(px(18.))
-                                            .object_fit(ObjectFit::Cover),
+                                            .object_fit(ObjectFit::Fill),
                                     );
                                 } else {
                                     card = card.child(
@@ -1649,13 +1674,13 @@ impl AteljeApp {
             self.cull_slots.clone()
         };
         let pane_count = slots.len().max(1);
-        let strip_h = 80.0f32;
-        let pane_gap = 10.0f32;
+        let strip_h = 84.0f32;
+        let pane_gap = 12.0f32;
         let stage_w = (viewport_w - 28.0 - pane_gap * (pane_count.saturating_sub(1) as f32))
             / pane_count as f32;
         let stage_h = (viewport_h - 66.0 - strip_h - 24.0).max(260.0);
         let zoom = self.cull_zoom.clamp(1.0, 6.0);
-        let pane_radius = if zoom > 1.01 { 8. } else { 20. };
+        let pane_radius = if zoom > 1.01 { 10. } else { 20. };
 
         div()
             .size_full()
@@ -1665,7 +1690,7 @@ impl AteljeApp {
             .flex_col()
             .gap(px(10.))
             .child(
-                // Equal-size synchronized photo panes
+                // Equal-size synchronized photo panes (seamless on surface_dim — zero nested letterbox cards!)
                 div()
                     .relative()
                     .flex_1()
@@ -1707,6 +1732,9 @@ impl AteljeApp {
                         let img_left = (stage_w - disp_w) * 0.5 + pan_x;
                         let img_top = (stage_h - disp_h) * 0.5 + pan_y;
                         let img_radius = if zoom > 1.01 { 0. } else { 20. };
+                        let badge_left = img_left.max(0.0) + 12.0;
+                        let badge_top = img_top.max(0.0) + 12.0;
+                        let bar_bottom = (stage_h - (img_top + disp_h)).max(0.0) + 12.0;
 
                         div()
                             .id(SharedString::from(format!("cull-pane-{slot_idx}")))
@@ -1716,7 +1744,7 @@ impl AteljeApp {
                             .h_full()
                             .rounded(px(pane_radius))
                             .overflow_hidden()
-                            .bg(t.surface_container())
+                            .bg(t.surface_dim())
                             .when(zoom > 1.01, |el| el.cursor_grab())
                             .when(zoom <= 1.01, |el| el.cursor_pointer())
                             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
@@ -1753,7 +1781,7 @@ impl AteljeApp {
                                     this.pan_cull_by(dx, dy, max_pan_x, max_pan_y, cx);
                                 }
                             }))
-                            // Aspect-fitted photo canvas synchronized across all panes with native SDF rounded corners
+                            // Aspect-fitted photo canvas synchronized across all panes
                             .child(
                                 div()
                                     .absolute()
@@ -1771,43 +1799,26 @@ impl AteljeApp {
                                         )
                                     }),
                             )
-                            // Subtle centered M3E focus pill indicator
-                            .when(is_focused, |el| {
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .top(px(8.))
-                                        .left_0()
-                                        .right_0()
-                                        .flex()
-                                        .justify_center()
-                                        .child(
-                                            div()
-                                                .w(px(52.))
-                                                .h(px(4.))
-                                                .rounded_full()
-                                                .bg(t.primary()),
-                                        ),
-                                )
-                            })
-                            // Top-left rank & decision badge (no # prefix)
+                            // Top-left rank & decision badge pinned cleanly inside photo corner
                             .child(
                                 div()
                                     .absolute()
-                                    .top(px(12.))
-                                    .left(px(12.))
+                                    .top(px(badge_top))
+                                    .left(px(badge_left))
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
                                     .child(
                                         div()
-                                            .h(px(30.))
-                                            .px(px(12.))
-                                            .rounded(px(11.))
+                                            .h(px(36.))
+                                            .px(px(14.))
+                                            .rounded(px(12.))
                                             .bg(if is_kept {
                                                 t.tertiary_container()
                                             } else if is_dropped {
                                                 t.error_container()
+                                            } else if is_focused {
+                                                t.primary()
                                             } else if is_best {
                                                 t.primary_container()
                                             } else {
@@ -1817,13 +1828,15 @@ impl AteljeApp {
                                                 t.on_tertiary_container()
                                             } else if is_dropped {
                                                 t.on_error_container()
+                                            } else if is_focused {
+                                                t.on_primary()
                                             } else if is_best {
                                                 t.on_primary_container()
                                             } else {
                                                 t.on_surface()
                                             })
-                                            .text_size(px(13.))
-                                            .font_weight(FontWeight::EXTRA_BOLD)
+                                            .text_size(px(15.))
+                                            .font_weight(FontWeight::BOLD)
                                             .flex()
                                             .items_center()
                                             .child(format!(
@@ -1834,12 +1847,12 @@ impl AteljeApp {
                                     .when(!hires_ready, |row| {
                                         row.child(
                                             div()
-                                                .h(px(28.))
-                                                .px(px(10.))
-                                                .rounded(px(10.))
+                                                .h(px(34.))
+                                                .px(px(12.))
+                                                .rounded(px(12.))
                                                 .bg(t.overlay_dark())
                                                 .text_color(t.on_surface_variant())
-                                                .text_size(px(12.))
+                                                .text_size(px(14.))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .flex()
                                                 .items_center()
@@ -1847,22 +1860,22 @@ impl AteljeApp {
                                         )
                                     }),
                             )
-                            // Per-pane crystal-clear Keep / Drop / Edit pill bar
+                            // Per-pane crystal-clear Keep / Drop / Edit pill bar pinned cleanly inside photo
                             .child(
                                 div()
                                     .absolute()
-                                    .bottom(px(12.))
-                                    .left(px(12.))
+                                    .bottom(px(bar_bottom))
+                                    .left(px(badge_left))
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
-                                    .p(px(4.))
+                                    .p(px(5.))
                                     .rounded_full()
                                     .bg(t.overlay_dark())
                                     .shadow(theme::floating_shadow())
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.))
+                                    .gap(px(5.))
                                     .child(
                                         div()
                                             .id(SharedString::from(format!(
@@ -1877,8 +1890,8 @@ impl AteljeApp {
                                                 );
                                             }))
                                             .cursor_pointer()
-                                            .h(px(34.))
-                                            .px(px(13.))
+                                            .h(px(38.))
+                                            .px(px(15.))
                                             .rounded_full()
                                             .bg(if is_kept {
                                                 t.tertiary()
@@ -1891,7 +1904,7 @@ impl AteljeApp {
                                             .gap(px(6.))
                                             .child(icon(
                                                 "icons/check.svg",
-                                                px(14.),
+                                                px(16.),
                                                 if is_kept {
                                                     t.on_tertiary()
                                                 } else {
@@ -1900,8 +1913,8 @@ impl AteljeApp {
                                             ))
                                             .child(
                                                 div()
-                                                    .text_size(px(13.))
-                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_size(px(15.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(if is_kept {
                                                         t.on_tertiary()
                                                     } else {
@@ -1924,8 +1937,8 @@ impl AteljeApp {
                                                 );
                                             }))
                                             .cursor_pointer()
-                                            .h(px(34.))
-                                            .px(px(12.))
+                                            .h(px(38.))
+                                            .px(px(14.))
                                             .rounded_full()
                                             .bg(if is_dropped {
                                                 t.error_container()
@@ -1938,7 +1951,7 @@ impl AteljeApp {
                                             .gap(px(5.))
                                             .child(icon(
                                                 "icons/x.svg",
-                                                px(13.),
+                                                px(15.),
                                                 if is_dropped {
                                                     t.on_error_container()
                                                 } else {
@@ -1947,8 +1960,8 @@ impl AteljeApp {
                                             ))
                                             .child(
                                                 div()
-                                                    .text_size(px(13.))
-                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_size(px(15.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(if is_dropped {
                                                         t.on_error_container()
                                                     } else {
@@ -1966,121 +1979,141 @@ impl AteljeApp {
                                                 this.open_darkroom(photo_idx, cx);
                                             }))
                                             .cursor_pointer()
-                                            .h(px(34.))
-                                            .px(px(12.))
+                                            .h(px(38.))
+                                            .px(px(14.))
                                             .rounded_full()
                                             .bg(t.surface_high())
                                             .hover(|s| s.bg(t.surface_highest()))
                                             .flex()
                                             .items_center()
-                                            .gap(px(5.))
-                                            .child(icon("icons/edit.svg", px(14.), t.on_surface()))
+                                            .gap(px(6.))
+                                            .child(icon("icons/edit.svg", px(15.), t.on_surface()))
                                             .child(
                                                 div()
-                                                    .text_size(px(13.))
-                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_size(px(15.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(t.on_surface())
                                                     .child("Edit"),
                                             ),
                                     ),
                             )
-                    }))
-                    // Shared synchronized zoom control pill
-                    .child(self.render_cull_zoom_pill(t, zoom, cx)),
+                    })),
             )
-            // Centered M3E filmstrip (no redundant frame count label, no # prefixes)
+            // Centered M3E filmstrip + right-aligned zoom control (zero overlap with photos, zero bottom clip)
             .child(
                 div()
                     .h(px(strip_h))
                     .w_full()
-                    .px(px(10.))
-                    .rounded(px(20.))
+                    .px(px(14.))
+                    .rounded(px(22.))
                     .bg(t.surface_low())
                     .flex()
                     .items_center()
-                    .justify_center()
+                    .gap(px(12.))
+                    .child(div().w(px(156.)).flex_shrink_0())
                     .child(
                         div()
-                            .id("cull-strip")
-                            .max_w_full()
-                            .overflow_x_scroll()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(68.))
                             .flex()
                             .items_center()
-                            .gap(px(8.))
-                            .children(stack.photo_indices.iter().enumerate().map(|(pos, &p_idx)| {
-                                let p = &self.photos[p_idx];
-                                let shown_slot = slots.iter().position(|&id| id == p_idx);
-                                let focused = shown_slot == Some(self.cull_focused_slot);
-                                let thumb = self.thumbs.get(&p_idx).cloned();
+                            .justify_center()
+                            .child(
+                                div()
+                                    .id("cull-strip")
+                                    .h(px(68.))
+                                    .max_w_full()
+                                    .overflow_x_scroll()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .children(stack.photo_indices.iter().enumerate().map(|(pos, &p_idx)| {
+                                        let p = &self.photos[p_idx];
+                                        let shown_slot = slots.iter().position(|&id| id == p_idx);
+                                        let focused = shown_slot == Some(self.cull_focused_slot);
+                                        let thumb = self.thumbs.get(&p_idx).cloned();
+                                        let thumb_h = 64.0f32;
+                                        let thumb_w = (thumb_h * p.aspect.clamp(0.6, 1.85)).round();
 
-                                let mut th = div()
-                                    .id(SharedString::from(format!("strip-{p_idx}")))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.select_cull_filmstrip_photo(p_idx, cx);
-                                    }))
-                                    .cursor_pointer()
-                                    .relative()
-                                    .flex_shrink_0()
-                                    .w(px(62.))
-                                    .h(px(62.))
-                                    .rounded(px(15.))
-                                    .bg(t.surface_container())
-                                    .when(p.decision == PhotoDecision::Dropped, |el| {
-                                        el.opacity(0.32)
-                                    });
+                                        let mut th = div()
+                                            .id(SharedString::from(format!("strip-{p_idx}")))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.select_cull_filmstrip_photo(p_idx, cx);
+                                            }))
+                                            .cursor_pointer()
+                                            .relative()
+                                            .flex_shrink_0()
+                                            .w(px(thumb_w))
+                                            .h(px(thumb_h))
+                                            .rounded(px(14.))
+                                            .overflow_hidden()
+                                            .bg(t.surface_container())
+                                            .when(p.decision == PhotoDecision::Dropped, |el| {
+                                                el.opacity(0.32)
+                                            });
 
-                                if let Some(im) = thumb {
-                                    th = th.child(
-                                        img(im)
-                                            .size_full()
-                                            .rounded(px(15.))
-                                            .object_fit(ObjectFit::Cover),
-                                    );
-                                }
-                                th = th.child(
-                                    div()
-                                        .absolute()
-                                        .top(px(5.))
-                                        .left(px(5.))
-                                        .min_w(px(22.))
-                                        .h(px(22.))
-                                        .px(px(5.))
-                                        .rounded(px(7.))
-                                        .bg(if focused {
-                                            t.primary()
-                                        } else {
-                                            t.overlay_dark()
-                                        })
-                                        .text_color(if focused {
-                                            t.on_primary()
-                                        } else {
-                                            t.on_surface()
-                                        })
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::BOLD)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(format!("{}", pos + 1)),
-                                );
-                                if p.decision != PhotoDecision::Undecided {
-                                    th = th.child(
-                                        div()
-                                            .absolute()
-                                            .bottom(px(5.))
-                                            .left(px(12.))
-                                            .right(px(12.))
-                                            .h(px(4.))
-                                            .rounded_full()
-                                            .bg(if p.decision == PhotoDecision::Kept {
-                                                t.tertiary()
-                                            } else {
-                                                t.error()
-                                            }),
-                                    );
-                                }
-                                th
-                            })),
+                                        if let Some(im) = thumb {
+                                            th = th.child(
+                                                img(im)
+                                                    .size_full()
+                                                    .rounded(px(14.))
+                                                    .object_fit(ObjectFit::Fill),
+                                            );
+                                        }
+                                        th = th.child(
+                                            div()
+                                                .absolute()
+                                                .top(px(5.))
+                                                .left(px(5.))
+                                                .min_w(px(24.))
+                                                .h(px(24.))
+                                                .px(px(6.))
+                                                .rounded(px(8.))
+                                                .bg(if focused {
+                                                    t.primary()
+                                                } else {
+                                                    t.overlay_dark()
+                                                })
+                                                .text_color(if focused {
+                                                    t.on_primary()
+                                                } else {
+                                                    t.on_surface()
+                                                })
+                                                .text_size(px(14.))
+                                                .font_weight(FontWeight::BOLD)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(format!("{}", pos + 1)),
+                                        );
+                                        if p.decision != PhotoDecision::Undecided {
+                                            th = th.child(
+                                                div()
+                                                    .absolute()
+                                                    .bottom(px(5.))
+                                                    .left(px(12.))
+                                                    .right(px(12.))
+                                                    .h(px(4.))
+                                                    .rounded_full()
+                                                    .bg(if p.decision == PhotoDecision::Kept {
+                                                        t.tertiary()
+                                                    } else {
+                                                        t.error()
+                                                    }),
+                                            );
+                                        }
+                                        th
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(156.))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_end()
+                            .child(self.render_cull_zoom_pill(t, zoom, cx)),
                     ),
             )
             .into_any_element()
@@ -2093,15 +2126,11 @@ impl AteljeApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         div()
-            .absolute()
-            .right(px(14.))
-            .bottom(px(14.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .h(px(40.))
+            .h(px(44.))
             .p(px(4.))
             .rounded_full()
             .bg(t.surface_high())
-            .shadow(theme::floating_shadow())
             .flex()
             .items_center()
             .gap(px(2.))
@@ -2112,14 +2141,14 @@ impl AteljeApp {
                         this.adjust_cull_zoom(0.8, cx);
                     }))
                     .cursor_pointer()
-                    .w(px(32.))
-                    .h(px(32.))
+                    .w(px(36.))
+                    .h(px(36.))
                     .rounded_full()
                     .hover(|s| s.bg(t.surface_highest()))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon("icons/zoom-out.svg", px(16.), t.on_surface())),
+                    .child(icon("icons/zoom-out.svg", px(17.), t.on_surface())),
             )
             .child(
                 div()
@@ -2128,13 +2157,13 @@ impl AteljeApp {
                         this.reset_cull_view(cx);
                     }))
                     .cursor_pointer()
-                    .h(px(32.))
+                    .h(px(36.))
                     .px(px(10.))
                     .rounded_full()
                     .hover(|s| s.bg(t.surface_highest()))
                     .flex()
                     .items_center()
-                    .text_size(px(14.))
+                    .text_size(px(15.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(t.on_surface())
                     .child(format!("{:.0}%", zoom * 100.0)),
@@ -2146,14 +2175,14 @@ impl AteljeApp {
                         this.adjust_cull_zoom(1.25, cx);
                     }))
                     .cursor_pointer()
-                    .w(px(32.))
-                    .h(px(32.))
+                    .w(px(36.))
+                    .h(px(36.))
                     .rounded_full()
                     .hover(|s| s.bg(t.surface_highest()))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon("icons/zoom-in.svg", px(16.), t.on_surface())),
+                    .child(icon("icons/zoom-in.svg", px(17.), t.on_surface())),
             )
     }
 
@@ -2189,7 +2218,7 @@ impl AteljeApp {
         let round_tot = ov.total_rounds().max(1);
         let loser_n = stack.photo_indices.len().saturating_sub(1);
 
-        let strip_h = 80.0f32;
+        let strip_h = 84.0f32;
         let stage_w = (viewport_w - 28.0).max(320.0);
         let stage_h = (viewport_h - 66.0 - strip_h - 24.0).max(260.0);
         let zoom = self.cull_zoom.clamp(1.0, 6.0);
@@ -2208,6 +2237,9 @@ impl AteljeApp {
         let img_left = (stage_w - disp_w) * 0.5 + pan_x;
         let img_top = (stage_h - disp_h) * 0.5 + pan_y;
         let img_radius = if zoom > 1.01 { 0. } else { 20. };
+        let badge_left = img_left.max(0.0) + 14.0;
+        let badge_top = img_top.max(0.0) + 14.0;
+        let bar_bottom = (stage_h - (img_top + disp_h)).max(0.0) + 14.0;
 
         let img_arc = self
             .cull_full_imgs
@@ -2231,7 +2263,7 @@ impl AteljeApp {
                     .w_full()
                     .rounded(px(20.))
                     .overflow_hidden()
-                    .bg(t.surface_container())
+                    .bg(t.surface_dim())
                     .when(zoom > 1.01, |el| el.cursor_grab())
                     .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                         cx.stop_propagation();
@@ -2281,19 +2313,19 @@ impl AteljeApp {
                                 )
                             }),
                     )
-                    // Top-left active slot badge (A vs B) + round counter
+                    // Top-left active slot badge (A vs B) + round counter pinned inside photo
                     .child(
                         div()
                             .absolute()
-                            .top(px(14.))
-                            .left(px(14.))
+                            .top(px(badge_top))
+                            .left(px(badge_left))
                             .flex()
                             .items_center()
                             .gap(px(8.))
                             .child(
                                 div()
-                                    .h(px(34.))
-                                    .px(px(14.))
+                                    .h(px(38.))
+                                    .px(px(16.))
                                     .rounded_full()
                                     .bg(if is_done {
                                         t.tertiary_container()
@@ -2309,8 +2341,8 @@ impl AteljeApp {
                                     } else {
                                         t.on_surface()
                                     })
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::EXTRA_BOLD)
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::BOLD)
                                     .flex()
                                     .items_center()
                                     .child(if is_done {
@@ -2324,12 +2356,12 @@ impl AteljeApp {
                             .when(!is_done, |row| {
                                 row.child(
                                     div()
-                                        .h(px(34.))
-                                        .px(px(12.))
+                                        .h(px(38.))
+                                        .px(px(14.))
                                         .rounded_full()
                                         .bg(t.overlay_dark())
                                         .text_color(t.on_surface_variant())
-                                        .text_size(px(13.))
+                                        .text_size(px(15.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .flex()
                                         .items_center()
@@ -2341,7 +2373,7 @@ impl AteljeApp {
                     .child(
                         div()
                             .absolute()
-                            .bottom(px(14.))
+                            .bottom(px(bar_bottom))
                             .left_0()
                             .right_0()
                             .flex()
@@ -2367,8 +2399,8 @@ impl AteljeApp {
                                                     this.overlay_pick(false, cx);
                                                 }))
                                                 .cursor_pointer()
-                                                .h(px(40.))
-                                                .px(px(16.))
+                                                .h(px(42.))
+                                                .px(px(18.))
                                                 .rounded_full()
                                                 .bg(if !showing_b {
                                                     t.primary()
@@ -2381,14 +2413,14 @@ impl AteljeApp {
                                                 } else {
                                                     t.on_surface()
                                                 })
-                                                .text_size(px(14.))
+                                                .text_size(px(15.))
                                                 .font_weight(FontWeight::BOLD)
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(6.))
                                                 .child(icon(
                                                     "icons/check.svg",
-                                                    px(15.),
+                                                    px(16.),
                                                     if !showing_b {
                                                         t.on_primary()
                                                     } else {
@@ -2414,7 +2446,7 @@ impl AteljeApp {
                                                     }),
                                                 )
                                                 .cursor_pointer()
-                                                .h(px(40.))
+                                                .h(px(42.))
                                                 .px(px(16.))
                                                 .rounded_full()
                                                 .bg(if showing_b {
@@ -2427,7 +2459,7 @@ impl AteljeApp {
                                                 } else {
                                                     t.on_surface_variant()
                                                 })
-                                                .text_size(px(13.))
+                                                .text_size(px(15.))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .flex()
                                                 .items_center()
@@ -2440,8 +2472,8 @@ impl AteljeApp {
                                                     this.overlay_pick(true, cx);
                                                 }))
                                                 .cursor_pointer()
-                                                .h(px(40.))
-                                                .px(px(16.))
+                                                .h(px(42.))
+                                                .px(px(18.))
                                                 .rounded_full()
                                                 .bg(if showing_b {
                                                     t.primary()
@@ -2454,14 +2486,14 @@ impl AteljeApp {
                                                 } else {
                                                     t.on_surface()
                                                 })
-                                                .text_size(px(14.))
+                                                .text_size(px(15.))
                                                 .font_weight(FontWeight::BOLD)
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(6.))
                                                 .child(icon(
                                                     "icons/check.svg",
-                                                    px(15.),
+                                                    px(16.),
                                                     if showing_b {
                                                         t.on_primary()
                                                     } else {
@@ -2479,18 +2511,18 @@ impl AteljeApp {
                                                     this.overlay_keep_winner_only(cx);
                                                 }))
                                                 .cursor_pointer()
-                                                .h(px(40.))
-                                                .px(px(16.))
+                                                .h(px(42.))
+                                                .px(px(18.))
                                                 .rounded_full()
                                                 .bg(t.tertiary())
                                                 .hover(|s| s.opacity(0.92))
                                                 .text_color(t.on_tertiary())
-                                                .text_size(px(14.))
+                                                .text_size(px(15.))
                                                 .font_weight(FontWeight::BOLD)
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(6.))
-                                                .child(icon("icons/check.svg", px(15.), t.on_tertiary()))
+                                                .child(icon("icons/check.svg", px(16.), t.on_tertiary()))
                                                 .child("Mark winner best"),
                                         )
                                         .child(
@@ -2500,20 +2532,20 @@ impl AteljeApp {
                                                     this.overlay_drop_losers(cx);
                                                 }))
                                                 .cursor_pointer()
-                                                .h(px(40.))
-                                                .px(px(16.))
+                                                .h(px(42.))
+                                                .px(px(18.))
                                                 .rounded_full()
                                                 .bg(t.error_container())
                                                 .hover(|s| s.opacity(0.92))
                                                 .text_color(t.on_error_container())
-                                                .text_size(px(14.))
+                                                .text_size(px(15.))
                                                 .font_weight(FontWeight::BOLD)
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(6.))
                                                 .child(icon(
                                                     "icons/trash.svg",
-                                                    px(15.),
+                                                    px(16.),
                                                     t.on_error_container(),
                                                 ))
                                                 .child(format!("Drop {loser_n} losers")),
@@ -2525,15 +2557,15 @@ impl AteljeApp {
                                                     this.overlay_restart(cx);
                                                 }))
                                                 .cursor_pointer()
-                                                .w(px(40.))
-                                                .h(px(40.))
+                                                .w(px(42.))
+                                                .h(px(42.))
                                                 .rounded_full()
                                                 .bg(t.surface_high())
                                                 .hover(|s| s.bg(t.surface_highest()))
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .child(icon("icons/reset.svg", px(16.), t.on_surface())),
+                                                .child(icon("icons/reset.svg", px(17.), t.on_surface())),
                                         )
                                     })
                                     .child(
@@ -2543,113 +2575,135 @@ impl AteljeApp {
                                                 this.open_darkroom(visible_idx, cx);
                                             }))
                                             .cursor_pointer()
-                                            .h(px(40.))
-                                            .px(px(14.))
+                                            .h(px(42.))
+                                            .px(px(16.))
                                             .rounded_full()
                                             .bg(t.surface_high())
                                             .hover(|s| s.bg(t.surface_highest()))
                                             .flex()
                                             .items_center()
-                                            .gap(px(5.))
-                                            .child(icon("icons/edit.svg", px(14.), t.on_surface()))
+                                            .gap(px(6.))
+                                            .child(icon("icons/edit.svg", px(16.), t.on_surface()))
                                             .child(
                                                 div()
-                                                    .text_size(px(13.))
+                                                    .text_size(px(15.))
                                                     .font_weight(FontWeight::BOLD)
                                                     .text_color(t.on_surface())
                                                     .child("Edit"),
                                             ),
                                     ),
                             ),
-                    )
-                    .child(self.render_cull_zoom_pill(t, zoom, cx)),
+                    ),
             )
-            // Centered filmstrip showing A / B / eliminated status
+            // Centered filmstrip + right-aligned zoom pill (explicit height — zero bottom clip!)
             .child(
                 div()
                     .h(px(strip_h))
                     .w_full()
-                    .px(px(10.))
-                    .rounded(px(20.))
+                    .px(px(14.))
+                    .rounded(px(22.))
                     .bg(t.surface_low())
                     .flex()
                     .items_center()
-                    .justify_center()
+                    .gap(px(12.))
+                    .child(div().w(px(156.)).flex_shrink_0())
                     .child(
                         div()
-                            .id("cull-overlay-strip")
-                            .max_w_full()
-                            .overflow_x_scroll()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(68.))
                             .flex()
                             .items_center()
-                            .gap(px(8.))
-                            .children(stack.photo_indices.iter().enumerate().map(|(pos, &p_idx)| {
-                                let is_a = p_idx == ov.champ;
-                                let is_b = ov.challenger == Some(p_idx);
-                                let is_loser = ov.losers.contains(&p_idx);
-                                let is_visible = p_idx == visible_idx;
-                                let thumb = self.thumbs.get(&p_idx).cloned();
+                            .justify_center()
+                            .child(
+                                div()
+                                    .id("cull-overlay-strip")
+                                    .h(px(68.))
+                                    .max_w_full()
+                                    .overflow_x_scroll()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .children(stack.photo_indices.iter().enumerate().map(|(pos, &p_idx)| {
+                                        let p = &self.photos[p_idx];
+                                        let is_a = p_idx == ov.champ;
+                                        let is_b = ov.challenger == Some(p_idx);
+                                        let is_loser = ov.losers.contains(&p_idx);
+                                        let is_visible = p_idx == visible_idx;
+                                        let thumb = self.thumbs.get(&p_idx).cloned();
+                                        let thumb_h = 64.0f32;
+                                        let thumb_w = (thumb_h * p.aspect.clamp(0.6, 1.85)).round();
 
-                                let mut th = div()
-                                    .id(SharedString::from(format!("ov-strip-{p_idx}")))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.select_cull_filmstrip_photo(p_idx, cx);
-                                    }))
-                                    .cursor_pointer()
-                                    .relative()
-                                    .flex_shrink_0()
-                                    .w(px(62.))
-                                    .h(px(62.))
-                                    .rounded(px(15.))
-                                    .bg(t.surface_container())
-                                    .when(is_loser, |el| el.opacity(0.32));
+                                        let mut th = div()
+                                            .id(SharedString::from(format!("ov-strip-{p_idx}")))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.select_cull_filmstrip_photo(p_idx, cx);
+                                            }))
+                                            .cursor_pointer()
+                                            .relative()
+                                            .flex_shrink_0()
+                                            .w(px(thumb_w))
+                                            .h(px(thumb_h))
+                                            .rounded(px(14.))
+                                            .overflow_hidden()
+                                            .bg(t.surface_container())
+                                            .when(is_loser, |el| el.opacity(0.32));
 
-                                if let Some(im) = thumb {
-                                    th = th.child(
-                                        img(im)
-                                            .size_full()
-                                            .rounded(px(15.))
-                                            .object_fit(ObjectFit::Cover),
-                                    );
-                                }
-                                let badge = if is_a {
-                                    if is_done { "★".to_string() } else { "A".to_string() }
-                                } else if is_b {
-                                    "B".to_string()
-                                } else {
-                                    format!("{}", pos + 1)
-                                };
-                                th.child(
-                                    div()
-                                        .absolute()
-                                        .top(px(5.))
-                                        .left(px(5.))
-                                        .min_w(px(22.))
-                                        .h(px(22.))
-                                        .px(px(5.))
-                                        .rounded(px(7.))
-                                        .bg(if is_visible {
-                                            t.primary()
-                                        } else if is_a || is_b {
-                                            t.primary_container()
+                                        if let Some(im) = thumb {
+                                            th = th.child(
+                                                img(im)
+                                                    .size_full()
+                                                    .rounded(px(14.))
+                                                    .object_fit(ObjectFit::Fill),
+                                            );
+                                        }
+                                        let badge = if is_a {
+                                            if is_done { "★".to_string() } else { "A".to_string() }
+                                        } else if is_b {
+                                            "B".to_string()
                                         } else {
-                                            t.overlay_dark()
-                                        })
-                                        .text_color(if is_visible {
-                                            t.on_primary()
-                                        } else if is_a || is_b {
-                                            t.on_primary_container()
-                                        } else {
-                                            t.on_surface()
-                                        })
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::BOLD)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(badge),
-                                )
-                            })),
+                                            format!("{}", pos + 1)
+                                        };
+                                        th.child(
+                                            div()
+                                                .absolute()
+                                                .top(px(5.))
+                                                .left(px(5.))
+                                                .min_w(px(24.))
+                                                .h(px(24.))
+                                                .px(px(6.))
+                                                .rounded(px(8.))
+                                                .bg(if is_visible {
+                                                    t.primary()
+                                                } else if is_a || is_b {
+                                                    t.primary_container()
+                                                } else {
+                                                    t.overlay_dark()
+                                                })
+                                                .text_color(if is_visible {
+                                                    t.on_primary()
+                                                } else if is_a || is_b {
+                                                    t.on_primary_container()
+                                                } else {
+                                                    t.on_surface()
+                                                })
+                                                .text_size(px(14.))
+                                                .font_weight(FontWeight::BOLD)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(badge),
+                                        )
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(156.))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_end()
+                            .child(self.render_cull_zoom_pill(t, zoom, cx)),
                     ),
             )
             .into_any_element()
@@ -3191,12 +3245,12 @@ impl AteljeApp {
                                                         .gap(px(6.))
                                                         .child(icon(
                                                             "icons/x.svg",
-                                                            px(13.),
+                                                            px(15.),
                                                             theme::hex(0xF3F4F8),
                                                         ))
                                                         .child(
                                                             div()
-                                                                .text_size(px(13.))
+                                                                .text_size(px(15.))
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .text_color(theme::hex(0xF3F4F8))
                                                                 .child("Cancel"),
@@ -4465,7 +4519,7 @@ impl AteljeApp {
                                         img(im)
                                             .size_full()
                                             .rounded(px(if selected { 15. } else { 18. }))
-                                            .object_fit(ObjectFit::Cover),
+                                            .object_fit(ObjectFit::Contain),
                                     );
                                 }
                                 if selected {
@@ -5125,12 +5179,12 @@ impl AteljeApp {
                             .absolute()
                             .top(px(14.))
                             .left(px(14.))
-                            .h(px(32.))
-                            .px(px(14.))
+                            .h(px(36.))
+                            .px(px(16.))
                             .rounded_full()
                             .bg(t.surface_high())
                             .text_color(t.on_surface())
-                            .text_size(px(13.))
+                            .text_size(px(15.))
                             .font_weight(FontWeight::BOLD)
                             .flex()
                             .items_center()
@@ -5141,12 +5195,12 @@ impl AteljeApp {
                             .absolute()
                             .top(px(14.))
                             .right(px(14.))
-                            .h(px(32.))
-                            .px(px(14.))
+                            .h(px(36.))
+                            .px(px(16.))
                             .rounded_full()
                             .bg(t.tertiary_container())
                             .text_color(t.on_tertiary_container())
-                            .text_size(px(13.))
+                            .text_size(px(15.))
                             .font_weight(FontWeight::BOLD)
                             .flex()
                             .items_center()
@@ -5578,7 +5632,7 @@ impl AteljeApp {
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(13.))
+                                                .text_size(px(14.))
                                                 .text_color(if on {
                                                     t.on_primary()
                                                 } else {

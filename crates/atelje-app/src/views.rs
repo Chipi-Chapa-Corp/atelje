@@ -1005,10 +1005,10 @@ impl AteljeApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut thumb_box = div()
-            .w(px(52.))
-            .h(px(52.))
+            .w(px(62.))
+            .h(px(62.))
             .flex_shrink_0()
-            .rounded(px(14.))
+            .rounded(px(16.))
             .bg(if active {
                 theme::hex_alpha(0x000000, 0x22)
             } else {
@@ -1022,13 +1022,13 @@ impl AteljeApp {
             thumb_box = thumb_box.child(
                 img(im)
                     .size_full()
-                    .rounded(px(14.))
+                    .rounded(px(16.))
                     .object_fit(ObjectFit::Cover),
             );
         } else {
             thumb_box = thumb_box.child(icon(
                 icon_path,
-                px(22.),
+                px(24.),
                 if active {
                     t.on_primary_container()
                 } else {
@@ -1043,10 +1043,10 @@ impl AteljeApp {
             .cursor_pointer()
             .flex_1()
             .min_w_0()
-            .h(px(68.))
-            .p(px(8.))
-            .pr(px(14.))
-            .rounded(px(20.))
+            .h(px(80.))
+            .p(px(9.))
+            .pr(px(16.))
+            .rounded(px(22.))
             .bg(if active {
                 t.primary_container()
             } else {
@@ -1061,7 +1061,7 @@ impl AteljeApp {
             })
             .flex()
             .items_center()
-            .gap(px(12.))
+            .gap(px(14.))
             .child(thumb_box)
             .child(
                 div()
@@ -1069,10 +1069,10 @@ impl AteljeApp {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
+                    .gap(px(3.))
                     .child(
                         div()
-                            .text_size(px(16.))
+                            .text_size(px(17.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if active {
                                 t.on_primary_container()
@@ -1086,10 +1086,10 @@ impl AteljeApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(5.))
+                            .gap(px(6.))
                             .child(icon(
                                 icon_path,
-                                px(13.),
+                                px(15.),
                                 if active {
                                     t.on_primary_container()
                                 } else {
@@ -1098,7 +1098,7 @@ impl AteljeApp {
                             ))
                             .child(
                                 div()
-                                    .text_size(px(13.))
+                                    .text_size(px(15.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(if active {
                                         t.on_primary_container()
@@ -3937,8 +3937,8 @@ impl AteljeApp {
                                                     }
                                                 })
                                             })
-                                            .h(px(30.))
-                                            .px(px(11.))
+                                            .h(px(34.))
+                                            .px(px(13.))
                                             .rounded_full()
                                             .bg(if applied {
                                                 t.primary_container()
@@ -3950,7 +3950,7 @@ impl AteljeApp {
                                             } else {
                                                 t.on_surface_variant()
                                             })
-                                            .text_size(px(12.))
+                                            .text_size(px(14.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .flex()
                                             .items_center()
@@ -4942,9 +4942,9 @@ impl AteljeApp {
                     .absolute()
                     .top(px(58.))
                     .right(px(62.))
-                    .w(px(250.))
-                    .p(px(8.))
-                    .rounded(px(20.))
+                    .w(px(280.))
+                    .p(px(10.))
+                    .rounded(px(22.))
                     .bg(t.surface_high())
                     .shadow(theme::dialog_shadow())
                     .flex()
@@ -4958,34 +4958,34 @@ impl AteljeApp {
                             }))
                             .cursor_pointer()
                             .px(px(14.))
-                            .py(px(10.))
+                            .py(px(12.))
                             .rounded(px(14.))
                             .hover(|s| s.bg(t.surface_highest()))
                             .flex()
                             .items_center()
-                            .gap(px(10.))
-                            .child(icon("icons/save.svg", px(17.), t.primary()))
+                            .gap(px(12.))
+                            .child(icon("icons/save.svg", px(19.), t.primary()))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(1.))
+                                    .gap(px(2.))
                                     .child(
                                         div()
-                                            .text_size(px(14.))
-                                            .font_weight(FontWeight::BOLD)
+                                            .text_size(px(16.))
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.on_surface())
                                             .child(if is_cloud {
-                                                "Save & replace in Cloud"
+                                                "Save & replace"
                                             } else {
-                                                "Save (overwrite original)"
+                                                "Save original"
                                             }),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(12.))
+                                            .text_size(px(14.))
                                             .text_color(t.on_surface_variant())
-                                            .child("Preserves EXIF & timestamp"),
+                                            .child("Keeps EXIF & date"),
                                     ),
                             ),
                     )
@@ -4997,33 +4997,33 @@ impl AteljeApp {
                             }))
                             .cursor_pointer()
                             .px(px(14.))
-                            .py(px(10.))
+                            .py(px(12.))
                             .rounded(px(14.))
                             .hover(|s| s.bg(t.surface_highest()))
                             .flex()
                             .items_center()
-                            .gap(px(10.))
-                            .child(icon("icons/export.svg", px(17.), theme::hex(0x72CE9C)))
+                            .gap(px(12.))
+                            .child(icon("icons/export.svg", px(19.), theme::hex(0x72CE9C)))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(1.))
+                                    .gap(px(2.))
                                     .child(
                                         div()
-                                            .text_size(px(14.))
-                                            .font_weight(FontWeight::BOLD)
+                                            .text_size(px(16.))
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.on_surface())
                                             .child("Save copy"),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(12.))
+                                            .text_size(px(14.))
                                             .text_color(t.on_surface_variant())
                                             .child(if is_cloud {
-                                                "Uploads copy into album"
+                                                "Adds copy to album"
                                             } else {
-                                                "Saves alongside original"
+                                                "Saves next to file"
                                             }),
                                     ),
                             ),
@@ -5170,11 +5170,6 @@ impl AteljeApp {
         let gphotos_albums = self.gphotos_albums.clone();
         let gphotos_connected = self.gphotos_client.is_some();
         let gphotos_connecting = self.gphotos_connecting;
-        let gphotos_account = self
-            .gphotos_client
-            .as_ref()
-            .map(|c| c.account().to_string())
-            .unwrap_or_default();
         let gphotos_error = self.gphotos_error.clone();
 
         let album_pairs: Vec<Vec<(usize, atelje_core::GPhotosAlbum)>> = gphotos_albums
@@ -5195,6 +5190,9 @@ impl AteljeApp {
             .chunks(2)
             .map(|c| c.to_vec())
             .collect();
+
+        let has_pics = !pic_pairs.is_empty();
+        let has_albums = !album_pairs.is_empty();
 
         div()
             .id("source-popover-backdrop")
@@ -5222,19 +5220,19 @@ impl AteljeApp {
                     .absolute()
                     .top(px(68.))
                     .left(px(16.))
-                    .w(px(600.))
-                    .p(px(20.))
-                    .rounded(px(26.))
+                    .w(px(660.))
+                    .p(px(22.))
+                    .rounded(px(28.))
                     .bg(t.surface_low())
                     .shadow(theme::dialog_shadow())
                     .flex()
                     .flex_col()
-                    .gap(px(14.))
+                    .gap(px(16.))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(10.))
                             .child(
                                 div()
                                     .id("pop-open-pictures")
@@ -5242,17 +5240,18 @@ impl AteljeApp {
                                         this.open_pictures_root(cx);
                                     }))
                                     .cursor_pointer()
-                                    .h(px(42.))
-                                    .px(px(16.))
+                                    .h(px(46.))
+                                    .px(px(20.))
                                     .rounded_full()
                                     .bg(t.primary())
+                                    .hover(|s| s.opacity(0.92))
                                     .text_color(t.on_primary())
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::EXTRA_BOLD)
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::BOLD)
                                     .flex()
                                     .items_center()
-                                    .gap(px(7.))
-                                    .child(icon("icons/folder.svg", px(16.), t.on_primary()))
+                                    .gap(px(8.))
+                                    .child(icon("icons/folder.svg", px(18.), t.on_primary()))
                                     .child("Pictures"),
                             )
                             .child(
@@ -5262,14 +5261,14 @@ impl AteljeApp {
                                         this.pick_local_folder(cx);
                                     }))
                                     .cursor_pointer()
-                                    .h(px(42.))
-                                    .px(px(15.))
+                                    .h(px(46.))
+                                    .px(px(20.))
                                     .rounded_full()
                                     .bg(t.surface_high())
                                     .hover(|s| s.bg(t.surface_highest()))
                                     .text_color(t.on_surface())
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .flex()
                                     .items_center()
                                     .child("Browse…"),
@@ -5289,70 +5288,26 @@ impl AteljeApp {
                                             this.connect_google_photos(cx);
                                         }))
                                         .cursor_pointer()
-                                        .h(px(42.))
-                                        .px(px(15.))
+                                        .h(px(46.))
+                                        .px(px(20.))
                                         .rounded_full()
                                         .bg(t.surface_high())
                                         .hover(|s| s.bg(t.surface_highest()))
                                         .flex()
                                         .items_center()
-                                        .gap(px(7.))
+                                        .gap(px(8.))
                                         .child(icon(
                                             "icons/cloud.svg",
-                                            px(16.),
+                                            px(18.),
                                             theme::hex(0x79B7F2),
                                         ))
                                         .child(
                                             div()
-                                                .text_size(px(14.))
-                                                .font_weight(FontWeight::BOLD)
+                                                .text_size(px(16.))
+                                                .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(t.on_surface())
                                                 .child(label),
                                         ),
-                                )
-                            })
-                            .when(gphotos_connected, |el| {
-                                el.child(
-                                    div()
-                                        .h(px(42.))
-                                        .px(px(14.))
-                                        .rounded_full()
-                                        .bg(t.surface_container())
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(7.))
-                                        .child(icon(
-                                            "icons/cloud.svg",
-                                            px(16.),
-                                            theme::hex(0x79B7F2),
-                                        ))
-                                        .child(
-                                            div()
-                                                .text_size(px(13.))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(t.on_surface_variant())
-                                                .truncate()
-                                                .child(gphotos_account),
-                                        ),
-                                )
-                            })
-                            .when(self.adb_devices.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .ml_auto()
-                                        .h(px(42.))
-                                        .w(px(42.))
-                                        .rounded_full()
-                                        .bg(t.surface_container())
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .opacity(0.5)
-                                        .child(icon(
-                                            "icons/phone.svg",
-                                            px(17.),
-                                            t.on_surface_variant(),
-                                        )),
                                 )
                             }),
                     )
@@ -5361,7 +5316,7 @@ impl AteljeApp {
                             div()
                                 .flex()
                                 .flex_wrap()
-                                .gap(px(7.))
+                                .gap(px(8.))
                                 .children(adb_rows.into_iter().map(|(serial, _model, alb)| {
                                     let s = serial.clone();
                                     let a = alb.clone();
@@ -5371,23 +5326,23 @@ impl AteljeApp {
                                             this.open_adb_album(s.clone(), a.clone(), cx);
                                         }))
                                         .cursor_pointer()
-                                        .h(px(38.))
-                                        .px(px(14.))
+                                        .h(px(44.))
+                                        .px(px(16.))
                                         .rounded_full()
                                         .bg(t.surface_high())
                                         .hover(|st| st.bg(t.surface_highest()))
                                         .flex()
                                         .items_center()
-                                        .gap(px(7.))
+                                        .gap(px(8.))
                                         .child(icon(
                                             "icons/phone.svg",
-                                            px(16.),
+                                            px(18.),
                                             theme::hex(0x72CE9C),
                                         ))
                                         .child(
                                             div()
-                                                .text_size(px(14.))
-                                                .font_weight(FontWeight::BOLD)
+                                                .text_size(px(16.))
+                                                .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(t.on_surface())
                                                 .child(alb),
                                         )
@@ -5397,12 +5352,12 @@ impl AteljeApp {
                     .child(
                         div()
                             .id("gphotos-album-scroll")
-                            .max_h(px(470.))
+                            .max_h(px(520.))
                             .overflow_y_scroll()
                             .flex()
                             .flex_col()
                             .gap(px(10.))
-                            .when(!pic_pairs.is_empty(), |col| {
+                            .when(has_pics, |col| {
                                 col.children(pic_pairs.into_iter().enumerate().map(|(r, pair)| {
                                     let single = pair.len() == 1;
                                     div()
@@ -5435,6 +5390,9 @@ impl AteljeApp {
                                         }))
                                         .when(single, |row| row.child(div().flex_1().min_w_0()))
                                 }))
+                            })
+                            .when(has_pics && gphotos_connected && has_albums, |col| {
+                                col.child(div().w_full().h(px(1.)).my(px(4.)).bg(t.surface_high()))
                             })
                             .when(gphotos_connected, |col| {
                                 col.children(album_pairs.into_iter().enumerate().map(|(r, pair)| {
@@ -5614,13 +5572,13 @@ impl AteljeApp {
                                         };
                                         b.child(
                                             div()
-                                                .text_size(px(14.))
+                                                .text_size(px(15.))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .child(p.label()),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(11.))
+                                                .text_size(px(13.))
                                                 .text_color(if on {
                                                     t.on_primary()
                                                 } else {
@@ -5633,7 +5591,7 @@ impl AteljeApp {
                             )
                             .child(
                                 div()
-                                    .text_size(px(13.))
+                                    .text_size(px(14.))
                                     .text_color(t.on_surface_variant())
                                     .child(self.config.vram_profile.description()),
                             ),
@@ -5651,7 +5609,7 @@ impl AteljeApp {
                                     .gap(px(8.))
                                     .child(
                                         div()
-                                            .text_size(px(14.))
+                                            .text_size(px(15.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.on_surface_variant())
                                             .child("Compute Backend"),
@@ -5670,11 +5628,11 @@ impl AteljeApp {
                                                         ))
                                                         .cursor_pointer()
                                                         .flex_1()
-                                                        .h(px(38.))
+                                                        .h(px(42.))
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
-                                                        .text_size(px(13.))
+                                                        .text_size(px(15.))
                                                         .font_weight(FontWeight::SEMIBOLD);
                                                     b = if on {
                                                         b.rounded_full()
@@ -5686,10 +5644,10 @@ impl AteljeApp {
                                                             .hover(|s| s.bg(t.surface_highest()))
                                                             .text_color(t.on_surface_variant());
                                                         if i == 0 {
-                                                            e.rounded_l(px(19.)).rounded_r(px(6.))
+                                                            e.rounded_l(px(21.)).rounded_r(px(6.))
                                                         } else if i == ComputeBackend::ALL.len() - 1
                                                         {
-                                                            e.rounded_l(px(6.)).rounded_r(px(19.))
+                                                            e.rounded_l(px(6.)).rounded_r(px(21.))
                                                         } else {
                                                             e.rounded(px(6.))
                                                         }
@@ -5708,7 +5666,7 @@ impl AteljeApp {
                                     .gap(px(8.))
                                     .child(
                                         div()
-                                            .text_size(px(14.))
+                                            .text_size(px(15.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.on_surface_variant())
                                             .child("AI Model"),
@@ -5728,11 +5686,11 @@ impl AteljeApp {
                                                         ))
                                                         .cursor_pointer()
                                                         .flex_1()
-                                                        .h(px(38.))
+                                                        .h(px(42.))
                                                         .flex()
                                                         .items_center()
                                                         .justify_center()
-                                                        .text_size(px(13.))
+                                                        .text_size(px(15.))
                                                         .font_weight(FontWeight::SEMIBOLD);
                                                     b = if on {
                                                         b.rounded_full()
@@ -5748,10 +5706,10 @@ impl AteljeApp {
                                                                 theme::hex_alpha(t.scheme.on_surface_variant, 0x66)
                                                             });
                                                         if i == 0 {
-                                                            e.rounded_l(px(19.)).rounded_r(px(6.))
+                                                            e.rounded_l(px(21.)).rounded_r(px(6.))
                                                         } else if i == AiModelChoice::ALL.len() - 1
                                                         {
-                                                            e.rounded_l(px(6.)).rounded_r(px(19.))
+                                                            e.rounded_l(px(6.)).rounded_r(px(21.))
                                                         } else {
                                                             e.rounded(px(6.))
                                                         }
@@ -5770,8 +5728,8 @@ impl AteljeApp {
                                 this.toggle_warm_ai_server(cx);
                             }))
                             .cursor_pointer()
-                            .px(px(14.))
-                            .py(px(10.))
+                            .px(px(16.))
+                            .py(px(12.))
                             .rounded(px(16.))
                             .bg(t.surface_container())
                             .hover(|s| s.bg(t.surface_high()))
@@ -5780,22 +5738,10 @@ impl AteljeApp {
                             .justify_between()
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
-                                    .child(
-                                        div()
-                                            .text_size(px(14.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(t.on_surface())
-                                            .child("Keep AI engine warm"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .text_color(t.on_surface_variant())
-                                            .child("Caches prompt embeddings and model weights between edits"),
-                                    ),
+                                    .text_size(px(16.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.on_surface())
+                                    .child("Keep AI engine warm"),
                             )
                             .child(
                                 div()

@@ -388,6 +388,7 @@ pub struct AteljeApp {
     pub darkroom_fade_alpha: f32,
     darkroom_fade_pending: bool,
     pub darkroom_generation: u64,
+    darkroom_last_interactive: Option<Instant>,
     pub mask_silhouette: Option<Arc<RenderImage>>,
     pub mask_tool_active: bool,
     pub selection_mode: SelectionMode,
@@ -555,6 +556,7 @@ impl AteljeApp {
             darkroom_fade_alpha: 1.0,
             darkroom_fade_pending: false,
             darkroom_generation: 0,
+            darkroom_last_interactive: None,
             mask_silhouette: None,
             mask_tool_active: false,
             selection_mode: SelectionMode::Add,
@@ -1964,6 +1966,15 @@ impl AteljeApp {
     }
 
     pub fn render_darkroom_interactive_now(&mut self, cx: &mut Context<Self>) {
+        // Coalesce high-frequency mouse_move events (~30 FPS cap) so dragging sliders never stalls the UI thread
+        let now = Instant::now();
+        if let Some(last) = self.darkroom_last_interactive
+            && now.duration_since(last) < Duration::from_millis(28)
+        {
+            cx.notify();
+            return;
+        }
+        self.darkroom_last_interactive = Some(now);
         let Some(photo_idx) = self.darkroom_photo_idx else {
             return;
         };
@@ -2236,14 +2247,14 @@ impl AteljeApp {
                 }
             }
         }
-        if let Some(folder) = &self.current_folder {
-            let _ = save_album_state(folder, &self.photos);
-        }
         if kind == FaderKind::ColorRadius {
             cx.notify();
         } else if self.dragging_fader.is_some() {
             self.render_darkroom_interactive_now(cx);
         } else {
+            if let Some(folder) = &self.current_folder {
+                let _ = save_album_state(folder, &self.photos);
+            }
             self.schedule_darkroom_render(cx);
         }
     }

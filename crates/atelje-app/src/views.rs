@@ -155,7 +155,7 @@ impl Render for AteljeApp {
                             .render_cull(t, viewport_w, viewport_h, cx)
                             .into_any_element(),
                         ViewMode::Darkroom => self
-                            .render_darkroom(t, viewport_w, viewport_h, cx)
+                            .render_darkroom(t, viewport_w, viewport_h, window.scale_factor(), cx)
                             .into_any_element(),
                     }),
             )
@@ -2889,6 +2889,7 @@ impl AteljeApp {
         t: Theme,
         viewport_w: f32,
         viewport_h: f32,
+        dpr: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let Some(photo_idx) = self.darkroom_photo_idx else {
@@ -2975,6 +2976,25 @@ impl AteljeApp {
         let img_origin_y = top_pad + img_top_local;
         self.darkroom_stage_rect = (img_origin_x, img_origin_y, disp_w, disp_h);
 
+        let vis_left_in_img = (-img_left_local).max(0.0);
+        let vis_top_in_img = (-img_top_local).max(0.0);
+        let vis_right_in_img = (outer_stage_w - img_left_local).min(disp_w).max(vis_left_in_img + 1.0);
+        let vis_bot_in_img = (outer_stage_h - img_top_local).min(disp_h).max(vis_top_in_img + 1.0);
+        let vis_w = (vis_right_in_img - vis_left_in_img).max(1.0);
+        let vis_h = (vis_bot_in_img - vis_top_in_img).max(1.0);
+        let vc = crate::app::ViewportCrop {
+            left: vis_left_in_img,
+            top: vis_top_in_img,
+            w: vis_w,
+            h: vis_h,
+            u0: (vis_left_in_img / disp_w.max(1.0)).clamp(0.0, 1.0),
+            v0: (vis_top_in_img / disp_h.max(1.0)).clamp(0.0, 1.0),
+            u1: (vis_right_in_img / disp_w.max(1.0)).clamp(0.0, 1.0),
+            v1: (vis_bot_in_img / disp_h.max(1.0)).clamp(0.0, 1.0),
+            dpr: dpr.clamp(1.0, 3.0),
+        };
+        self.darkroom_viewport_crop = vc;
+
         let thumb_fallback = self.darkroom_thumb_fallback.clone();
         let stage_img = if self.darkroom_hold_original {
             self.darkroom_original.clone()
@@ -2991,6 +3011,11 @@ impl AteljeApp {
             self.darkroom_tab == DarkroomTab::Tone && (self.mask_tool_active || has_mask) && !ai_busy;
         let picker_ring_px = (sample_radius as f32 * 2.0 * (disp_w / src_w)).clamp(10.0, 140.0);
         let photo_radius = if zoom > 1.01 { 0. } else { 16. };
+        let selection_mask_overlay = if !ai_busy && !is_crop_tab {
+            self.ensure_selection_mask_overlay(photo_idx)
+        } else {
+            None
+        };
         let live_stroke_overlay = self.selection_stroke_overlay.clone();
         let show_wc = self.config.window_controls.should_show();
 
@@ -3316,15 +3341,36 @@ impl AteljeApp {
                                     )
                                 })
                             })
-                            // Smooth anti-aliased thin glowing live stroke curve (zero giant dots!)
+                            // Resolution-independent screen-space SDF selection overlay (crisp at 1x–6x zoom, zero milky fog!)
+                            .when_some(selection_mask_overlay, |el, im| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .left(px(vc.left))
+                                        .top(px(vc.top))
+                                        .w(px(vc.w))
+                                        .h(px(vc.h))
+                                        .child(
+                                            img(im)
+                                                .size_full()
+                                                .rounded(px(photo_radius))
+                                                .object_fit(ObjectFit::Fill),
+                                        ),
+                                )
+                            })
+                            // Smooth Catmull-Rom native-HiDPI live stroke curve while dragging
                             .when_some(live_stroke_overlay, |el, im| {
                                 el.child(
                                     div()
                                         .absolute()
-                                        .inset_0()
+                                        .left(px(vc.left))
+                                        .top(px(vc.top))
+                                        .w(px(vc.w))
+                                        .h(px(vc.h))
                                         .child(
                                             img(im)
                                                 .size_full()
+                                                .rounded(px(photo_radius))
                                                 .object_fit(ObjectFit::Fill),
                                         ),
                                 )
@@ -3823,7 +3869,7 @@ impl AteljeApp {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.show_mask_overlay = !this.show_mask_overlay;
                                             this.erase_menu_open = false;
-                                            this.schedule_darkroom_render(cx);
+                                            cx.notify();
                                         }))
                                         .cursor_pointer()
                                         .h(px(40.))

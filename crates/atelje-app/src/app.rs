@@ -13,9 +13,9 @@ use atelje_core::{
     apply_cull_to_trash, apply_unstacked_splits, build_stacks, detect_adb_devices,
     erase_masked_object, extract_seed_rgb, inspect_thumbnail, load_album_cache, make_frosted_base,
     mark_photos_unstacked, render_edited, render_gemini_shimmer_bgra, render_live_stroke_bgra,
-    rgba_to_bgra, run_flux2_ai_edit, sample_average_color, save_album_cache, save_album_state,
-    save_jpeg_preserving_metadata, scan_folder, scan_subfolders, segment_at_point,
-    shutdown_ai_server, sync_adb_album,
+    render_selection_overlay_bgra, rgba_to_bgra, run_flux2_ai_edit, sample_average_color,
+    save_album_cache, save_album_state, save_jpeg_preserving_metadata, scan_folder,
+    scan_subfolders, segment_at_point, shutdown_ai_server, sync_adb_album,
 };
 use gpui::{
     Context, FocusHandle, Focusable, KeyDownEvent, KeyUpEvent, RenderImage, ScrollDelta,
@@ -306,6 +306,44 @@ pub enum BgEvent {
     Toast(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectionOverlayKey {
+    pub photo_idx: usize,
+    pub mask_version: u64,
+    pub uv_q: [i32; 4],
+    pub phys_w: u32,
+    pub phys_h: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ViewportCrop {
+    pub left: f32,
+    pub top: f32,
+    pub w: f32,
+    pub h: f32,
+    pub u0: f32,
+    pub v0: f32,
+    pub u1: f32,
+    pub v1: f32,
+    pub dpr: f32,
+}
+
+impl Default for ViewportCrop {
+    fn default() -> Self {
+        Self {
+            left: 0.0,
+            top: 0.0,
+            w: 1.0,
+            h: 1.0,
+            u0: 0.0,
+            v0: 0.0,
+            u1: 1.0,
+            v1: 1.0,
+            dpr: 1.0,
+        }
+    }
+}
+
 pub struct AteljeApp {
     pub config: Config,
     pub config_path: PathBuf,
@@ -391,6 +429,10 @@ pub struct AteljeApp {
     pub selection_dragging: bool,
     pub selection_stroke: Vec<(f32, f32)>,
     pub selection_stroke_overlay: Option<Arc<RenderImage>>,
+    pub selection_mask_version: u64,
+    pub selection_mask_overlay: Option<Arc<RenderImage>>,
+    pub selection_mask_overlay_key: Option<SelectionOverlayKey>,
+    pub darkroom_viewport_crop: ViewportCrop,
     pub de_square_thumbs: HashMap<usize, Arc<RenderImage>>,
     pending_de_square: HashSet<usize>,
     pub show_mask_overlay: bool,
@@ -564,6 +606,10 @@ impl AteljeApp {
             selection_dragging: false,
             selection_stroke: Vec::new(),
             selection_stroke_overlay: None,
+            selection_mask_version: 0,
+            selection_mask_overlay: None,
+            selection_mask_overlay_key: None,
+            darkroom_viewport_crop: ViewportCrop::default(),
             de_square_thumbs: HashMap::new(),
             pending_de_square: HashSet::new(),
             show_mask_overlay: true,
@@ -1251,6 +1297,9 @@ impl AteljeApp {
                                 let _ = save_album_state(folder, &self.photos);
                             }
                             self.mask_silhouette = None;
+                            self.selection_mask_version = self.selection_mask_version.wrapping_add(1);
+                            self.selection_mask_overlay = None;
+                            self.selection_mask_overlay_key = None;
                             self.mask_tool_active = false;
                             self.full_cache.remove(&photo_idx);
                             self.load_full_photo(photo_idx);
@@ -2250,12 +2299,7 @@ impl AteljeApp {
             }
         }
         self.darkroom_generation = self.darkroom_generation.wrapping_add(1);
-        let show_tint = if self.show_mask_overlay && recipe.active_mask.is_some() {
-            Some(self.theme.scheme.primary)
-        } else {
-            None
-        };
-        let edited = render_edited(&src, &recipe, None, &ai_imgs, show_tint);
+        let edited = render_edited(&src, &recipe, None, &ai_imgs, None);
         self.darkroom_edited = Some(rgba_image_to_render_image(edited));
         cx.notify();
     }
@@ -2283,11 +2327,6 @@ impl AteljeApp {
         }
         self.darkroom_generation = self.darkroom_generation.wrapping_add(1);
         let generation = self.darkroom_generation;
-        let show_tint = if self.show_mask_overlay && recipe.active_mask.is_some() {
-            Some(self.theme.scheme.primary)
-        } else {
-            None
-        };
         let overlay_path = recipe.double_exp.overlay_path.clone();
         let tx = self.tx.clone();
 
@@ -2300,7 +2339,7 @@ impl AteljeApp {
                     ai_cached.insert(p, Arc::new(img.to_rgba8()));
                 }
             }
-            let edited = render_edited(&src, &recipe, overlay.as_ref(), &ai_cached, show_tint);
+            let edited = render_edited(&src, &recipe, overlay.as_ref(), &ai_cached, None);
             let preview = rgba_image_to_render_image(edited);
             let _ = tx.send(BgEvent::EditedPreviewReady {
                 photo_idx,
@@ -3104,18 +3143,66 @@ impl AteljeApp {
             self.selection_stroke_overlay = None;
             return;
         }
-        let (_, _, dw, dh) = self.darkroom_stage_rect;
-        let max_side = 960.0f32;
-        let scale = (max_side / dw.max(dh).max(1.0)).min(1.0);
-        let w = (dw * scale).round().clamp(128.0, max_side) as u32;
-        let h = (dh * scale).round().clamp(128.0, max_side) as u32;
+        let vc = self.darkroom_viewport_crop;
+        let max_side = 1920.0f32;
+        let phys_w_f = vc.w * vc.dpr;
+        let phys_h_f = vc.h * vc.dpr;
+        let scale = (max_side / phys_w_f.max(phys_h_f).max(1.0)).min(1.0);
+        let w = (phys_w_f * scale).round().clamp(64.0, max_side) as u32;
+        let h = (phys_h_f * scale).round().clamp(64.0, max_side) as u32;
+        let eff_dpr = (vc.dpr * scale).max(1.0);
         let bgra = render_live_stroke_bgra(
             w,
             h,
+            [vc.u0, vc.v0, vc.u1, vc.v1],
+            eff_dpr,
             &self.selection_stroke,
             self.selection_mode == SelectionMode::Add,
         );
         self.selection_stroke_overlay = Some(bgra_image_to_render_image(bgra));
+    }
+
+    pub fn ensure_selection_mask_overlay(&mut self, photo_idx: usize) -> Option<Arc<RenderImage>> {
+        if !self.show_mask_overlay || self.darkroom_hold_original {
+            return None;
+        }
+        let mask = self.photos.get(photo_idx)?.recipe.active_mask.as_ref()?;
+        let vc = self.darkroom_viewport_crop;
+        let max_side = 1920.0f32;
+        let phys_w_f = vc.w * vc.dpr;
+        let phys_h_f = vc.h * vc.dpr;
+        let scale = (max_side / phys_w_f.max(phys_h_f).max(1.0)).min(1.0);
+        let phys_w = (phys_w_f * scale).round().clamp(64.0, max_side) as u32;
+        let phys_h = (phys_h_f * scale).round().clamp(64.0, max_side) as u32;
+        let key = SelectionOverlayKey {
+            photo_idx,
+            mask_version: self.selection_mask_version,
+            uv_q: [
+                (vc.u0 * 10_000.0).round() as i32,
+                (vc.v0 * 10_000.0).round() as i32,
+                (vc.u1 * 10_000.0).round() as i32,
+                (vc.v1 * 10_000.0).round() as i32,
+            ],
+            phys_w,
+            phys_h,
+        };
+        if self.selection_mask_overlay_key == Some(key)
+            && let Some(cached) = &self.selection_mask_overlay
+        {
+            return Some(cached.clone());
+        }
+        let eff_dpr = (vc.dpr * scale).max(1.0);
+        let bgra = render_selection_overlay_bgra(
+            mask,
+            [vc.u0, vc.v0, vc.u1, vc.v1],
+            phys_w,
+            phys_h,
+            eff_dpr,
+        );
+        let rendered = bgra_image_to_render_image(bgra);
+        self.selection_mask_overlay_key = Some(key);
+        self.selection_mask_overlay = Some(rendered.clone());
+        Some(rendered)
     }
 
     pub fn begin_selection_stroke(&mut self, u: f32, v: f32, add: bool, cx: &mut Context<Self>) {
@@ -3291,6 +3378,9 @@ impl AteljeApp {
         }
         self.mask_silhouette = None;
         self.selection_stroke_overlay = None;
+        self.selection_mask_version = self.selection_mask_version.wrapping_add(1);
+        self.selection_mask_overlay = None;
+        self.selection_mask_overlay_key = None;
         self.mask_tool_active = false;
         self.selection_mode = SelectionMode::Add;
         self.selection_dragging = false;
@@ -3299,6 +3389,9 @@ impl AteljeApp {
     }
 
     pub fn rebuild_mask_silhouette(&mut self) {
+        self.selection_mask_version = self.selection_mask_version.wrapping_add(1);
+        self.selection_mask_overlay = None;
+        self.selection_mask_overlay_key = None;
         let Some(photo_idx) = self.darkroom_photo_idx else {
             self.mask_silhouette = None;
             return;

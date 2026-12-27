@@ -220,13 +220,55 @@ impl MaskData {
         if self.inverted { 1.0 - val } else { val }
     }
 
+    pub fn sample_bicubic(&self, u: f32, v: f32) -> f32 {
+        if self.width == 0 || self.height == 0 || self.alpha.is_empty() {
+            return 1.0;
+        }
+        #[inline]
+        fn cr(t: f32, p0: f32, p1: f32, p2: f32, p3: f32) -> f32 {
+            let t2 = t * t;
+            let t3 = t2 * t;
+            0.5 * ((2.0 * p1)
+                + (-p0 + p2) * t
+                + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+                + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3)
+        }
+        let iw = self.width as isize;
+        let ih = self.height as isize;
+        let fx = u.clamp(0.0, 1.0) * (self.width - 1) as f32;
+        let fy = v.clamp(0.0, 1.0) * (self.height - 1) as f32;
+        let ix = fx.floor() as isize;
+        let iy = fy.floor() as isize;
+        let tx = fx - ix as f32;
+        let ty = fy - iy as f32;
+        let w = self.width as usize;
+        let at = |x: isize, y: isize| -> f32 {
+            let cx = x.clamp(0, iw - 1) as usize;
+            let cy = y.clamp(0, ih - 1) as usize;
+            self.alpha[cy * w + cx] as f32 * (1.0 / 255.0)
+        };
+        let mut rows = [0.0f32; 4];
+        for (j, dy) in (-1..=2).enumerate() {
+            let y = iy + dy;
+            rows[j] = cr(
+                tx,
+                at(ix - 1, y),
+                at(ix, y),
+                at(ix + 1, y),
+                at(ix + 2, y),
+            );
+        }
+        let val = cr(ty, rows[0], rows[1], rows[2], rows[3]).clamp(0.0, 1.0);
+        if self.inverted { 1.0 - val } else { val }
+    }
+
     pub fn new_for_image(img_w: u32, img_h: u32) -> Self {
         let max_side = 1536.0f32;
         let sw = img_w.max(1) as f32;
         let sh = img_h.max(1) as f32;
-        let scale = (max_side / sw.max(sh)).min(1.0);
-        let w = (sw * scale).round().clamp(64.0, max_side) as u32;
-        let h = (sh * scale).round().clamp(64.0, max_side) as u32;
+        let scale = max_side / sw.max(sh);
+        let w = (sw * scale).round().clamp(128.0, max_side) as u32;
+        let h = (sh * scale).round().clamp(128.0, max_side) as u32;
         Self {
             width: w,
             height: h,
@@ -3807,31 +3849,351 @@ pub fn render_gemini_shimmer_bgra(frosted: &RgbaImage, phase: f32) -> RgbaImage 
     RgbaImage::from_raw(w as u32, h as u32, out).unwrap_or_else(|| frosted.clone())
 }
 
-/// Renders a smooth, anti-aliased thin glowing stroke curve in BGRA for live selection dragging.
+fn edt_1d_sq(f: &[f32], out: &mut [f32], v: &mut [usize], z: &mut [f32]) {
+    const INF: f32 = 1e15;
+    let mut has_any = false;
+    let mut k = 0usize;
+    for (q, &fq) in f.iter().enumerate() {
+        if fq >= INF * 0.5 {
+            continue;
+        }
+        if !has_any {
+            has_any = true;
+            k = 0;
+            v[0] = q;
+            z[0] = f32::NEG_INFINITY;
+            z[1] = f32::INFINITY;
+            continue;
+        }
+        let qf = q as f32;
+        let q2 = qf * qf;
+        loop {
+            let vk = v[k];
+            let vkf = vk as f32;
+            let s = ((fq + q2) - (f[vk] + vkf * vkf)) / (2.0 * (qf - vkf));
+            if s <= z[k] {
+                k -= 1;
+            } else {
+                k += 1;
+                v[k] = q;
+                z[k] = s;
+                z[k + 1] = f32::INFINITY;
+                break;
+            }
+        }
+    }
+    if !has_any {
+        out.fill(INF);
+        return;
+    }
+    let mut k = 0usize;
+    for (q, dst) in out.iter_mut().enumerate() {
+        let qf = q as f32;
+        while z[k + 1] < qf {
+            k += 1;
+        }
+        let d = qf - v[k] as f32;
+        *dst = d * d + f[v[k]];
+    }
+}
+
+fn edt_2d_sq(seeds: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let mut pass1 = vec![0.0f32; w * h];
+    pass1.par_chunks_mut(w).enumerate().for_each(|(y, dst)| {
+        let src = &seeds[y * w..(y + 1) * w];
+        let mut v = vec![0usize; w];
+        let mut z = vec![0.0f32; w + 1];
+        edt_1d_sq(src, dst, &mut v, &mut z);
+    });
+    let mut trans = vec![0.0f32; w * h];
+    for y in 0..h {
+        let row = &pass1[y * w..(y + 1) * w];
+        for x in 0..w {
+            trans[x * h + y] = row[x];
+        }
+    }
+    let mut pass2_t = vec![0.0f32; w * h];
+    pass2_t.par_chunks_mut(h).enumerate().for_each(|(x, dst)| {
+        let src = &trans[x * h..(x + 1) * h];
+        let mut v = vec![0usize; h];
+        let mut z = vec![0.0f32; h + 1];
+        edt_1d_sq(src, dst, &mut v, &mut z);
+    });
+    let mut out = vec![0.0f32; w * h];
+    out.par_chunks_mut(w).enumerate().for_each(|(y, dst)| {
+        for (x, slot) in dst.iter_mut().enumerate() {
+            *slot = pass2_t[x * h + y];
+        }
+    });
+    out
+}
+
+fn smooth_field_3x3(src: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let mut tmp = vec![0.0f32; w * h];
+    tmp.par_chunks_mut(w).enumerate().for_each(|(y, dst)| {
+        let row = &src[y * w..(y + 1) * w];
+        for x in 0..w {
+            let l = row[x.saturating_sub(1)];
+            let c = row[x];
+            let r = row[(x + 1).min(w - 1)];
+            dst[x] = (l + 2.0 * c + r) * 0.25;
+        }
+    });
+    let mut out = vec![0.0f32; w * h];
+    out.par_chunks_mut(w).enumerate().for_each(|(y, dst)| {
+        let yu = y.saturating_sub(1) * w;
+        let yc = y * w;
+        let yd = (y + 1).min(h - 1) * w;
+        for x in 0..w {
+            dst[x] = (tmp[yu + x] + 2.0 * tmp[yc + x] + tmp[yd + x]) * 0.25;
+        }
+    });
+    out
+}
+
+/// Renders a crisp, resolution-independent screen-space selection overlay in straight BGRA.
+///
+/// Uses Catmull-Rom bicubic sampling + Felzenszwalb-Huttenlocher exact 2D Euclidean Distance Transform
+/// with subpixel zero-crossing refinement so the outline stays vector-sharp at any zoom level (1x–6x).
+///
+/// - Outside selection: clean dark studio scrim so the selected subject stays 100% sharp & untouched
+/// - Inside selection: completely transparent center (zero milky fog) with a delicate cool-iridescent
+///   inner rim glow hugging the boundary
+/// - Boundary: razor-thin 1.4 logical px anti-aliased luminous white hairline + subtle dark outer shadow
+pub fn render_selection_overlay_bgra(
+    mask: &MaskData,
+    uv_rect: [f32; 4],
+    out_w: u32,
+    out_h: u32,
+    dpr: f32,
+) -> RgbaImage {
+    const INF: f32 = 1e15;
+    let [u0, v0, u1, v1] = uv_rect;
+    let w = out_w.clamp(32, 1920) as usize;
+    let h = out_h.clamp(32, 1920) as usize;
+    let dpr = dpr.clamp(1.0, 3.0);
+    let span_u = (u1 - u0).max(1e-5);
+    let span_v = (v1 - v0).max(1e-5);
+
+    let mut field = vec![0.0f32; w * h];
+    field.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+        let v = v0 + ((y as f32 + 0.5) / h as f32) * span_v;
+        for (x, slot) in row.iter_mut().enumerate() {
+            let u = u0 + ((x as f32 + 0.5) / w as f32) * span_u;
+            *slot = mask.sample_bicubic(u, v);
+        }
+    });
+
+    // Dissolve any mask-grid stairsteps when zoomed in, plus 1 gentle 3x3 binomial pass for smooth subpixel gradients
+    let px_per_texel = ((w as f32) / (span_u * mask.width.max(1) as f32))
+        .max((h as f32) / (span_v * mask.height.max(1) as f32));
+    if px_per_texel > 1.05 {
+        let rad = ((px_per_texel * 0.72).round() as usize).clamp(1, 4);
+        field = box_blur_f32(&field, w, h, rad);
+        field = box_blur_f32(&field, w, h, rad);
+    }
+    let smooth = smooth_field_3x3(&field, w, h);
+
+    let mut in_seeds = vec![INF; w * h];
+    let mut out_seeds = vec![INF; w * h];
+    for i in 0..(w * h) {
+        if smooth[i] < 0.5 {
+            in_seeds[i] = 0.0;
+        } else {
+            out_seeds[i] = 0.0;
+        }
+    }
+    let d_in_sq = edt_2d_sq(&in_seeds, w, h);
+    let d_out_sq = edt_2d_sq(&out_seeds, w, h);
+
+    #[inline]
+    fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+        let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    #[inline]
+    fn over(dst: &mut [f32; 4], src: [f32; 4]) {
+        let a = src[3];
+        if a <= 1e-5 {
+            return;
+        }
+        let inv = 1.0 - a;
+        dst[0] = src[0] * a + dst[0] * inv;
+        dst[1] = src[1] * a + dst[1] * inv;
+        dst[2] = src[2] * a + dst[2] * inv;
+        dst[3] = a + dst[3] * inv;
+    }
+
+    let inv_dpr = 1.0 / dpr;
+    let mut out = vec![0u8; w * h * 4];
+
+    out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
+        let ym = y.saturating_sub(1) * w;
+        let yc = y * w;
+        let yp = (y + 1).min(h - 1) * w;
+        let v = v0 + ((y as f32 + 0.5) / h as f32) * span_v;
+        for x in 0..w {
+            let i = yc + x;
+            let a_c = smooth[i];
+            let sdf_grid = if a_c >= 0.5 {
+                let dsq = d_in_sq[i];
+                if dsq >= INF * 0.5 { 1000.0 } else { dsq.sqrt() - 0.5 }
+            } else {
+                let dsq = d_out_sq[i];
+                if dsq >= INF * 0.5 { -1000.0 } else { -(dsq.sqrt() - 0.5) }
+            };
+
+            let sdf_px = if sdf_grid.abs() < 2.2 {
+                let xl = x.saturating_sub(1);
+                let xr = (x + 1).min(w - 1);
+                let gx = (smooth[yc + xr] - smooth[yc + xl]) * 0.5;
+                let gy = (smooth[yp + x] - smooth[ym + x]) * 0.5;
+                let grad = (gx * gx + gy * gy).sqrt();
+                if grad > 0.06 {
+                    let sub = ((a_c - 0.5) / grad).clamp(-2.0, 2.0);
+                    let blend = smoothstep(0.9, 2.1, sdf_grid.abs());
+                    sub * (1.0 - blend) + sdf_grid * blend
+                } else {
+                    sdf_grid
+                }
+            } else {
+                sdf_grid
+            };
+
+            let d = sdf_px * inv_dpr;
+            let mut acc = [0.0f32; 4];
+
+            // 1. Clean dark studio scrim strictly outside the selection (zero fog inside!)
+            if d < 0.8 {
+                let outside_cov = smoothstep(0.55, -0.65, d);
+                over(&mut acc, [6.0 / 255.0, 8.0 / 255.0, 12.0 / 255.0, 0.36 * outside_cov]);
+            }
+
+            // 2. Whisper-delicate cool-prismatic inner rim glow hugging 0..14 logical px inside
+            if d > -0.6 && d < 18.0 {
+                let inner_cov = smoothstep(-0.5, 0.6, d);
+                let falloff = (-d.max(0.0) / 5.2).exp();
+                let glow_a = 0.17 * inner_cov * falloff;
+                if glow_a > 0.002 {
+                    let u = u0 + ((x as f32 + 0.5) / w as f32) * span_u;
+                    let sheen = 0.5 + 0.5 * (u * 5.2 + v * 4.1).sin();
+                    let gr = (158.0 + 62.0 * sheen) / 255.0;
+                    let gg = (224.0 - 16.0 * sheen) / 255.0;
+                    over(&mut acc, [gr, gg, 1.0, glow_a]);
+                }
+            }
+
+            // 3. Subtle dark outer micro-shadow so the thin hairline pops on bright skies/paper
+            if d > -2.8 && d < 0.6 {
+                let sh = smoothstep(-2.8, -0.25, d) * smoothstep(0.55, -0.35, d);
+                over(&mut acc, [0.0, 0.0, 0.0, 0.36 * sh]);
+            }
+
+            // 4. Razor-thin 1.4 logical px subpixel-antialiased luminous white hairline
+            let ad = d.abs();
+            if ad < 1.35 {
+                let line_cov = smoothstep(1.15, 0.22, ad);
+                over(&mut acc, [250.0 / 255.0, 252.0 / 255.0, 1.0, 0.94 * line_cov]);
+            }
+
+            let o = x * 4;
+            let pa = acc[3];
+            if pa > 1e-4 {
+                let inv_a = 1.0 / pa;
+                // Straight-alpha BGRA for GPUI RenderImage
+                row[o] = ((acc[2] * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                row[o + 1] = ((acc[1] * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                row[o + 2] = ((acc[0] * inv_a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                row[o + 3] = (pa.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
+    });
+
+    RgbaImage::from_raw(w as u32, h as u32, out).unwrap()
+}
+
+/// Renders a smooth, Catmull-Rom anti-aliased thin glowing stroke curve in straight BGRA
+/// directly at visible viewport resolution so dragging stays vector-crisp at any zoom level.
 pub fn render_live_stroke_bgra(
     w: u32,
     h: u32,
+    uv_rect: [f32; 4],
+    dpr: f32,
     points: &[(f32, f32)],
     add: bool,
 ) -> RgbaImage {
-    let w = w.clamp(64, 1400) as usize;
-    let h = h.clamp(64, 1400) as usize;
+    let [u0, v0, u1, v1] = uv_rect;
+    let w = w.clamp(32, 1920) as usize;
+    let h = h.clamp(32, 1920) as usize;
+    let dpr = dpr.clamp(1.0, 3.0);
     let mut out = vec![0u8; w * h * 4];
     if points.is_empty() {
         return RgbaImage::from_raw(w as u32, h as u32, out).unwrap();
     }
     let wf = w as f32;
     let hf = h as f32;
-    let (cr, cg, cb) = if add {
-        (248.0f32, 250.0f32, 255.0f32)
-    } else {
-        (255.0f32, 130.0f32, 130.0f32)
+    let span_u = (u1 - u0).max(1e-5);
+    let span_v = (v1 - v0).max(1e-5);
+    let to_px = |&(u, v): &(f32, f32)| -> (f32, f32) {
+        (((u - u0) / span_u) * wf, ((v - v0) / span_v) * hf)
     };
+    let raw: Vec<(f32, f32)> = points.iter().map(to_px).collect();
+
+    // Open Catmull-Rom subdivision so even fast drags draw a silky curve without kinks
+    let mut smooth_pts = Vec::with_capacity(raw.len() * 3);
+    if raw.len() <= 2 {
+        smooth_pts.extend_from_slice(&raw);
+    } else {
+        let n = raw.len();
+        for i in 0..(n - 1) {
+            let p0 = raw[i.saturating_sub(1)];
+            let p1 = raw[i];
+            let p2 = raw[i + 1];
+            let p3 = raw[(i + 2).min(n - 1)];
+            let seg_len = ((p2.0 - p1.0).powi(2) + (p2.1 - p1.1).powi(2)).sqrt();
+            let subdiv = (seg_len / (4.5 * dpr)).ceil().clamp(1.0, 10.0) as usize;
+            for s in 0..subdiv {
+                let t = s as f32 / subdiv as f32;
+                let t2 = t * t;
+                let t3 = t2 * t;
+                let sx = 0.5
+                    * ((2.0 * p1.0)
+                        + (-p0.0 + p2.0) * t
+                        + (2.0 * p0.0 - 5.0 * p1.0 + 4.0 * p2.0 - p3.0) * t2
+                        + (-p0.0 + 3.0 * p1.0 - 3.0 * p2.0 + p3.0) * t3);
+                let sy = 0.5
+                    * ((2.0 * p1.1)
+                        + (-p0.1 + p2.1) * t
+                        + (2.0 * p0.1 - 5.0 * p1.1 + 4.0 * p2.1 - p3.1) * t2
+                        + (-p0.1 + 3.0 * p1.1 - 3.0 * p2.1 + p3.1) * t3);
+                smooth_pts.push((sx, sy));
+            }
+        }
+        smooth_pts.push(*raw.last().unwrap());
+    }
+
+    let (cr, cg, cb) = if add {
+        (250.0f32, 252.0f32, 255.0f32)
+    } else {
+        (255.0f32, 126.0f32, 138.0f32)
+    };
+    let max_rad = 3.4 * dpr;
+    let pad = max_rad.ceil() as isize + 1;
+    let inv_dpr = 1.0 / dpr;
+
     let draw_seg = |out: &mut [u8], x0: f32, y0: f32, x1: f32, y1: f32| {
-        let min_x = (x0.min(x1).floor() as isize - 4).max(0) as usize;
-        let max_x = (x0.max(x1).ceil() as usize + 4).min(w - 1);
-        let min_y = (y0.min(y1).floor() as isize - 4).max(0) as usize;
-        let max_y = (y0.max(y1).ceil() as usize + 4).min(h - 1);
+        if x0.max(x1) < -max_rad
+            || x0.min(x1) > wf + max_rad
+            || y0.max(y1) < -max_rad
+            || y0.min(y1) > hf + max_rad
+        {
+            return;
+        }
+        let min_x = (x0.min(x1).floor() as isize - pad).max(0) as usize;
+        let max_x = ((x0.max(x1).ceil() as isize + pad).min(w as isize - 1)).max(0) as usize;
+        let min_y = (y0.min(y1).floor() as isize - pad).max(0) as usize;
+        let max_y = ((y0.max(y1).ceil() as isize + pad).min(h as isize - 1)).max(0) as usize;
         let vx = x1 - x0;
         let vy = y1 - y0;
         let vlen2 = (vx * vx + vy * vy).max(1e-6);
@@ -3842,22 +4204,19 @@ pub fn render_live_stroke_bgra(
                 let t = (((px - x0) * vx + (py - y0) * vy) / vlen2).clamp(0.0, 1.0);
                 let dx = px - (x0 + vx * t);
                 let dy = py - (y0 + vy * t);
-                let dist = (dx * dx + dy * dy).sqrt();
-                if dist < 3.2 {
-                    let core = (1.0 - ((dist - 0.55).max(0.0) / 0.95)).clamp(0.0, 1.0);
-                    let halo = (1.0 - (dist / 3.2)).clamp(0.0, 1.0).powi(2) * 0.48;
-                    let a = core.max(halo);
+                let d_log = (dx * dx + dy * dy).sqrt() * inv_dpr;
+                if d_log < 3.4 {
+                    let core = (1.0 - ((d_log - 0.55).max(0.0) / 0.85)).clamp(0.0, 1.0);
+                    let core = core * core * (3.0 - 2.0 * core);
+                    let halo = (1.0 - (d_log / 3.4)).clamp(0.0, 1.0).powi(2) * 0.48;
+                    let a = (core * 0.96).max(halo);
                     let o = (y * w + x) * 4;
                     let old_a = out[o + 3] as f32 / 255.0;
                     if a > old_a {
-                        let mix_core = if a > 1e-3 { (core / a).clamp(0.0, 1.0) } else { 0.0 };
-                        let r = cr * mix_core;
-                        let g = cg * mix_core;
-                        let b = cb * mix_core;
-                        // BGRA premultiplied-friendly alpha for crisp GPUI compositing
-                        out[o] = b.round() as u8;
-                        out[o + 1] = g.round() as u8;
-                        out[o + 2] = r.round() as u8;
+                        let mix_core = if a > 1e-3 { ((core * 0.96) / a).clamp(0.0, 1.0) } else { 0.0 };
+                        out[o] = (cb * mix_core).round() as u8;
+                        out[o + 1] = (cg * mix_core).round() as u8;
+                        out[o + 2] = (cr * mix_core).round() as u8;
                         out[o + 3] = (a * 255.0).round() as u8;
                     }
                 }
@@ -3865,19 +4224,12 @@ pub fn render_live_stroke_bgra(
         }
     };
 
-    if points.len() == 1 {
-        let x0 = points[0].0 * wf;
-        let y0 = points[0].1 * hf;
+    if smooth_pts.len() == 1 {
+        let (x0, y0) = smooth_pts[0];
         draw_seg(&mut out, x0, y0, x0 + 0.1, y0 + 0.1);
     } else {
-        for win in points.windows(2) {
-            draw_seg(
-                &mut out,
-                win[0].0 * wf,
-                win[0].1 * hf,
-                win[1].0 * wf,
-                win[1].1 * hf,
-            );
+        for win in smooth_pts.windows(2) {
+            draw_seg(&mut out, win[0].0, win[0].1, win[1].0, win[1].1);
         }
     }
     RgbaImage::from_raw(w as u32, h as u32, out).unwrap()
@@ -4392,5 +4744,40 @@ mod tests {
         mask.apply_selection_stroke(&pts, 0.02, true);
         let aa_pixels = mask.alpha.iter().filter(|&&a| a > 0 && a < 255).count();
         assert!(aa_pixels > 200, "Expected anti-aliased edge pixels, got {aa_pixels}");
+    }
+
+    #[test]
+    fn selection_overlay_has_clear_interior_dark_scrim_and_smooth_zoomed_outline() {
+        let mut mask = MaskData::new_for_image(1200, 900);
+        let mut pts = Vec::new();
+        for i in 0..32 {
+            let a = (i as f32 / 32.0) * std::f32::consts::TAU;
+            pts.push((0.5 + 0.22 * a.cos(), 0.5 + 0.22 * a.sin()));
+        }
+        pts.push(pts[0]);
+        mask.apply_selection_stroke(&pts, 0.02, true);
+
+        // Full view: center inside selection must be 100% transparent (zero milky fog), outside must be dark scrim
+        let full = render_selection_overlay_bgra(&mask, [0.0, 0.0, 1.0, 1.0], 400, 300, 1.0);
+        let center = full.get_pixel(200, 150).0;
+        assert_eq!(center[3], 0, "Selected interior must stay crystal clear (alpha=0), got {center:?}");
+        let outside = full.get_pixel(10, 10).0;
+        assert!(
+            outside[3] >= 80 && outside[0] <= 24 && outside[1] <= 24 && outside[2] <= 24,
+            "Outside selection should be clean dark scrim, got {outside:?}"
+        );
+
+        // 4x zoomed view crossing the top edge of the circle: hairline must have crisp luminous core + smooth AA
+        let zoomed = render_selection_overlay_bgra(&mask, [0.38, 0.22, 0.62, 0.40], 480, 360, 1.0);
+        let bright_hairline = zoomed
+            .pixels()
+            .filter(|p| p.0[3] > 200 && p.0[0] > 235 && p.0[1] > 235 && p.0[2] > 235)
+            .count();
+        let aa_edge = zoomed
+            .pixels()
+            .filter(|p| p.0[3] > 20 && p.0[3] < 200 && p.0[2] > 100)
+            .count();
+        assert!(bright_hairline > 80, "Expected crisp luminous white hairline at 4x zoom, got {bright_hairline}");
+        assert!(aa_edge > 120, "Expected smooth subpixel AA transition pixels at 4x zoom, got {aa_edge}");
     }
 }

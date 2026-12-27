@@ -30,7 +30,8 @@ pub use pipeline::{
     apply_detail_preserving_light_transfer, apply_oklab_color_anchor, compute_ai_cache_key,
     compute_mask_crop_rect, erase_masked_object, extract_loupe_crop, loupe_crop_rect,
     make_frosted_base, parse_sd_cli_progress_line, parse_sd_server_progress, render_edited,
-    render_gemini_shimmer_bgra, render_live_stroke_bgra, rgba_to_bgra, run_flux2_ai_edit,
+    render_gemini_shimmer_bgra, render_live_stroke_bgra, render_selection_overlay_bgra,
+    rgba_to_bgra, run_flux2_ai_edit,
     sample_average_color, segment_at_point, shutdown_ai_server,
 };
 pub use stacks::{

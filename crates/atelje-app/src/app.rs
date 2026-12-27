@@ -2141,7 +2141,7 @@ impl AteljeApp {
             self.ai_anim_phase = start.elapsed().as_secs_f32();
             let should_render = self
                 .ai_shimmer_last_tick
-                .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(30));
+                .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(16));
             if should_render && let Some(base) = &self.ai_frosted_base {
                 let bgra = render_gemini_shimmer_bgra(base, self.ai_anim_phase);
                 self.ai_shimmer_frame = Some(bgra_image_to_render_image(bgra));

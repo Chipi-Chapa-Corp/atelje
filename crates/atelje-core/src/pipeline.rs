@@ -3724,13 +3724,14 @@ fn fast_diffusion_inpaint(src: &RgbaImage, mask: &MaskData) -> RgbaImage {
     out
 }
 
-/// Builds an aspect-matched dark Gaussian-frosted base (~384px) for the chromatic halftone AI wave.
+/// Builds an aspect-matched dark velvety frosted base (~600px) for the chromatic halftone AI wave.
 pub fn make_frosted_base(src: &RgbaImage) -> RgbaImage {
     let sw = src.width().max(1);
     let sh = src.height().max(1);
-    let scale = (384.0 / sw.max(sh) as f32).min(1.0);
-    let w = (sw as f32 * scale).round().clamp(96.0, 384.0) as usize;
-    let h = (sh as f32 * scale).round().clamp(96.0, 384.0) as usize;
+    let max_side = 600.0f32;
+    let scale = max_side / sw.max(sh) as f32;
+    let w = (sw as f32 * scale).round().clamp(128.0, max_side) as usize;
+    let h = (sh as f32 * scale).round().clamp(128.0, max_side) as usize;
     let small = image::imageops::resize(src, w as u32, h as u32, image::imageops::FilterType::Triangle);
     let raw = small.as_raw();
     let n = w * h;
@@ -3742,8 +3743,8 @@ pub fn make_frosted_base(src: &RgbaImage) -> RgbaImage {
         cg[i] = raw[i * 4 + 1] as f32 / 255.0;
         cb[i] = raw[i * 4 + 2] as f32 / 255.0;
     }
-    let rad = (w.max(h) / 28).clamp(5, 14);
-    for _ in 0..2 {
+    let rad = (w.max(h) / 18).clamp(10, 34);
+    for _ in 0..3 {
         cr = box_blur_f32(&cr, w, h, rad);
         cg = box_blur_f32(&cg, w, h, rad);
         cb = box_blur_f32(&cb, w, h, rad);
@@ -3757,87 +3758,128 @@ pub fn make_frosted_base(src: &RgbaImage) -> RgbaImage {
     RgbaImage::from_raw(w as u32, h as u32, out).unwrap_or(small)
 }
 
-/// Renders one frame of the Nano-Banana-style RGB chromatic-dispersion halftone wave in BGRA.
+/// Renders one frame of the silky Nano-Banana-3-style chromatic-dispersion halftone wave in BGRA.
 pub fn render_gemini_shimmer_bgra(frosted: &RgbaImage, phase: f32) -> RgbaImage {
     let w = frosted.width().max(1) as usize;
     let h = frosted.height().max(1) as usize;
     let src = frosted.as_raw();
     let mut out = vec![255u8; w * h * 4];
 
-    // Fine rotated halftone dot matrix (~6.0px pitch at 384px -> crisp prismatic micro-dots)
-    let pitch = (w.max(h) as f32 / 64.0).clamp(4.2, 6.8);
+    // Fine silky rotated micro-dot matrix (~96 dots across the long edge)
+    let pitch = (w.max(h) as f32 / 96.0).clamp(4.8, 7.2);
     let inv_pitch = 1.0 / pitch;
-    let angle = 0.28f32; // ~16 deg rotated screen
+    let angle = 0.36f32; // ~21 deg screen rotation matching lenticular glass
     let ca = angle.cos();
     let sa = angle.sin();
 
-    // Sweeping organic diagonal light wave (cycles cleanly bottom-left -> top-right)
-    let cyc = (phase * 0.42) % 2.2 - 0.55;
-    let t1 = phase * 0.85;
-    let t2 = phase * 0.58;
+    // Alternating organic sweeping ribbons (2.4s per sweep: BL->TR then TL->BR, continuous zero-gap flow)
+    let sweep_period = 2.4f32;
+    let eval_sweep = |t_raw: f32, diag_axis: f32, perp_axis: f32| -> (f32, f32) {
+        let local = t_raw.rem_euclid(sweep_period * 1.65);
+        if local >= sweep_period {
+            return (0.0, 0.0);
+        }
+        let p = local / sweep_period;
+        // Smooth ease-in-out sweep across [-0.36, 1.78] so the wave enters immediately with no dead pause
+        let eased = p * p * (3.0 - 2.0 * p);
+        let head = -0.36 + 2.14 * eased;
+        // Organic curved S-ribbon warp
+        let curve = 0.18 * (perp_axis * 3.1 + p * 3.6).sin()
+            + 0.09 * (perp_axis * 5.2 - p * 2.2).cos();
+        let dist = (diag_axis + curve) - head;
+        // Soft wide velvety Gaussian ribbon + gentle fade at entry/exit
+        let env = (p * std::f32::consts::PI).sin().powf(0.45);
+        let core = (-(dist * dist) / (0.36 * 0.36)).exp() * env;
+        (core, dist)
+    };
 
     #[inline]
-    fn dot_cell(gx: f32, gy: f32, radius: f32) -> f32 {
+    fn soft_dot(gx: f32, gy: f32, inv_sigma2: f32) -> f32 {
         let fx = gx - gx.floor() - 0.5;
         let fy = gy - gy.floor() - 0.5;
-        let d = (fx * fx + fy * fy).sqrt();
-        ((radius - d) / 0.16).clamp(0.0, 1.0)
+        let d2 = fx * fx + fy * fy;
+        (-d2 * inv_sigma2).exp()
+    }
+
+    #[inline]
+    fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
     }
 
     out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
         let yf = y as f32 + 0.5;
         let v = yf / h as f32;
         let row_off = y * w * 4;
+        let edge_v = v.min(1.0 - v);
         for x in 0..w {
             let xf = x as f32 + 0.5;
             let u = xf / w as f32;
             let i = row_off + x * 4;
 
-            // Deep dark frosted glass photo underneath (soft vignette, breathing gently)
-            let ex = (u - 0.5) * 2.0;
-            let ey = (v - 0.5) * 2.0;
-            let edge_glow = ((ex * ex + ey * ey).sqrt() - 0.68).clamp(0.0, 0.7) * 0.42;
+            // Deep velvety dark frosted photo underneath (subtle ambient glow, never harsh)
+            let br = (src[i] as f32 / 255.0) * 0.15 + 0.048;
+            let bg = (src[i + 1] as f32 / 255.0) * 0.15 + 0.048;
+            let bb = (src[i + 2] as f32 / 255.0) * 0.16 + 0.052;
 
-            let br = (src[i] as f32 / 255.0) * 0.24 + 0.045;
-            let bg = (src[i + 1] as f32 / 255.0) * 0.24 + 0.045;
-            let bb = (src[i + 2] as f32 / 255.0) * 0.25 + 0.050;
+            // Sweep A: bottom-left -> top-right; Sweep B (offset by 0.85 * period): top-left -> bottom-right
+            let d_a = u * 0.72 + (1.0 - v) * 0.72;
+            let p_a = u * 0.70 - (1.0 - v) * 0.70;
+            let (w_a, dist_a) = eval_sweep(phase, d_a, p_a);
 
-            // Organic curved diagonal wavefront + trailing edge halo
-            let warp = 0.14 * (u * 3.1 - t1).sin() * (v * 2.8 + t2).cos()
-                + 0.08 * ((u - v) * 3.6 + t2 * 1.2).sin();
-            let diag = (u * 0.72 + (1.0 - v) * 0.68) + warp;
-            let d_main = diag - cyc;
-            let d_wrap = diag - (cyc - 2.2);
-            let d_wave = if d_main.abs() < d_wrap.abs() { d_main } else { d_wrap };
+            let d_b = u * 0.72 + v * 0.72;
+            let p_b = u * 0.70 - v * 0.70;
+            let (w_b, dist_b) = eval_sweep(phase + sweep_period * 0.825, d_b, p_b);
 
-            let wave = (-(d_wave * d_wave) / (0.28 * 0.28)).exp();
-            let intensity = (wave * 0.94 + edge_glow * (0.35 + 0.65 * wave)).clamp(0.0, 1.0);
+            let (wave, d_wave) = if w_a >= w_b {
+                (w_a.max(w_b * 0.68).min(1.0), dist_a)
+            } else {
+                (w_b.max(w_a * 0.68).min(1.0), dist_b)
+            };
 
-            // Rotated dot-grid coordinates with RGB chromatic subpixel dispersion!
+            // Soft feathered outer edge fade + subtle optical edge-bevel refraction
+            let edge_min = u.min(1.0 - u).min(edge_v);
+            let outer_fade = smoothstep(0.0, 0.044, edge_min);
+            let bevel_glow = smoothstep(0.10, 0.015, edge_min) * outer_fade * 0.34;
+
+            let intensity = ((wave * 0.90 + bevel_glow * (0.25 + 0.75 * wave)) * outer_fade)
+                .clamp(0.0, 1.0);
+
+            // Rotated micro-dot coordinates with pearlescent optical RGB prism dispersion
             let rx = (xf * ca - yf * sa) * inv_pitch;
             let ry = (xf * sa + yf * ca) * inv_pitch;
-            let disp = 0.22 + 0.14 * (1.0 - wave);
-            let dot_r_sz = 0.18 + 0.24 * intensity;
+            let shoulder = (1.0 - wave).clamp(0.0, 1.0);
+            let rim_disp = smoothstep(0.16, 0.02, edge_min) * 0.16;
+            let disp = 0.18 + 0.15 * shoulder + rim_disp;
+            // Radial direction gently bends dispersion toward the edges like curved optical glass
+            let dir_x = (u - 0.5) * 1.45 + 0.52;
+            let dir_y = (v - 0.5) * 1.45 - 0.48;
+            let dir_len = (dir_x * dir_x + dir_y * dir_y).sqrt().max(0.25);
+            let dx = (dir_x / dir_len) * disp;
+            let dy = (dir_y / dir_len) * disp;
 
-            let dr = dot_cell(rx - disp, ry - disp * 0.45, dot_r_sz);
-            let dg = dot_cell(rx, ry + disp * 0.35, dot_r_sz);
-            let db = dot_cell(rx + disp, ry - disp * 0.20, dot_r_sz);
+            // Soft Gaussian bokeh micro-dots (silky lenticular glass feel)
+            let sigma = 0.19 + 0.12 * intensity;
+            let inv_sigma2 = 1.0 / (2.0 * sigma * sigma);
+            let dr = soft_dot(rx - dx, ry - dy, inv_sigma2);
+            let dg = soft_dot(rx, ry, inv_sigma2);
+            let db = soft_dot(rx + dx, ry + dy, inv_sigma2);
 
-            // Subtle iridescent spectral fringe at wavefront shoulders, luminous silver-white at crest
-            let shoulder = (-(d_wave.abs() - 0.24).powi(2) / (0.14 * 0.14)).exp();
-            let tint_r = 0.88 + 0.18 * shoulder * (d_wave.signum() * 0.5 + 0.5);
-            let tint_g = 0.90 + 0.10 * wave;
-            let tint_b = 0.94 + 0.18 * shoulder * (-d_wave.signum() * 0.5 + 0.5);
+            // Delicate iridescent pastel prism sheen across the wave shoulders & curved glass rim
+            let fringe = (-(d_wave.abs() - 0.28).powi(2) / (0.22 * 0.22)).exp();
+            let side = (d_wave * 2.4).clamp(-1.0, 1.0);
+            let tint_r = 0.90 + 0.22 * fringe * (0.5 + 0.5 * side);
+            let tint_g = 0.92 + 0.10 * wave;
+            let tint_b = 0.96 + 0.24 * fringe * (0.5 - 0.5 * side);
 
-            // Soft milky veil beneath the dots inside the wave
-            let veil = intensity * 0.24;
-            let dot_gain = intensity * 0.68;
+            let veil = intensity * 0.11;
+            let dot_gain = intensity * 0.46;
 
-            let r = (br + veil * 0.86 + dr * dot_gain * tint_r).clamp(0.0, 1.0);
-            let g = (bg + veil * 0.88 + dg * dot_gain * tint_g).clamp(0.0, 1.0);
-            let b = (bb + veil * 0.94 + db * dot_gain * tint_b).clamp(0.0, 1.0);
+            // Gentle filmic shoulder so peaks stay silky pearl-silver (~0.62 max) instead of blown-out white
+            let r = (br + veil * 0.86 + dr * dot_gain * tint_r).clamp(0.0, 0.88);
+            let g = (bg + veil * 0.88 + dg * dot_gain * tint_g).clamp(0.0, 0.88);
+            let b = (bb + veil * 0.94 + db * dot_gain * tint_b).clamp(0.0, 0.92);
 
-            // Direct BGRA output for zero-copy GPUI RenderImage
             let o = x * 4;
             row[o] = (b * 255.0).round() as u8;
             row[o + 1] = (g * 255.0).round() as u8;

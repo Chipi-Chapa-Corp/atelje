@@ -4055,6 +4055,12 @@ impl AteljeApp {
             .issues
             .iter()
             .enumerate()
+            .filter(|(_, iss)| {
+                !matches!(
+                    iss.kind,
+                    IssueKind::Glare | IssueKind::HarshShadows | IssueKind::Underexposed
+                )
+            })
             .map(|(i, iss)| {
                 (
                     i,
@@ -4245,17 +4251,17 @@ impl AteljeApp {
         }
 
         div()
-            .id("tone-panel-scroll")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
             .flex()
             .flex_col()
+            .justify_between()
             .gap(px(14.))
             .when(busy, |el| el.opacity(0.42))
-            // === 1. TOP: DETERMINISTIC ACTIONS (Auto Fix + detected issues + Select/Erase + Doc Scan) ===
+            // === 1. TOP (pinned top): DETERMINISTIC ACTIONS (Auto Fix + Select + deterministic issue chips) ===
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap(px(8.))
@@ -4387,75 +4393,92 @@ impl AteljeApp {
                         )
                     }),
             )
-            // === 2. CENTER: DETERMINISTIC SLIDERS ===
-            .child(div().w_full().h(px(1.)).bg(t.surface_high()))
-            .child(self.render_fader(
-                t,
-                FaderKind::Shadows,
-                "icons/shadows.svg",
-                "Shadows",
-                format!("{:+.0}", tone.shadows),
-                (tone.shadows + 100.0) / 200.0,
-                tone.shadows.abs() > 0.5,
-                cx,
-            ))
-            .child(self.render_fader(
-                t,
-                FaderKind::Highlights,
-                "icons/highlights.svg",
-                "Highlights",
-                format!("{:+.0}", tone.highlights),
-                (tone.highlights + 100.0) / 200.0,
-                tone.highlights.abs() > 0.5,
-                cx,
-            ))
-            .child(self.render_fader(
-                t,
-                FaderKind::Dehaze,
-                "icons/dehaze.svg",
-                "Dehaze",
-                format!("{:.0}", tone.dehaze),
-                tone.dehaze / 100.0,
-                tone.dehaze > 0.5,
-                cx,
-            ))
-            .child(self.render_fader(
-                t,
-                FaderKind::Denoise,
-                "icons/denoise.svg",
-                "Denoise",
-                format!("{:.0}", tone.denoise),
-                tone.denoise / 100.0,
-                tone.denoise > 0.5,
-                cx,
-            ))
-            .child(self.render_fader(
-                t,
-                FaderKind::Detail,
-                "icons/detail.svg",
-                "Detail",
-                format!("{:.0}", tone.detail),
-                tone.detail / 100.0,
-                tone.detail > 0.5,
-                cx,
-            ))
-            .child(self.render_fader(
-                t,
-                FaderKind::Vibrance,
-                "icons/vibrance.svg",
-                "Vibrance",
-                format!("{:+.0}", tone.vibrance),
-                (tone.vibrance + 100.0) / 200.0,
-                tone.vibrance.abs() > 0.5,
-                cx,
-            ))
-            // === 3. BOTTOM: AI TOOLS (become sliders in-place when active) + PROMPT BOX ===
-            .child(div().w_full().h(px(1.)).bg(t.surface_high()))
+            // === 2. CENTER (vertically centered in middle): DETERMINISTIC SLIDERS ===
             .child(
                 div()
+                    .id("tone-sliders-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .my_auto()
+                            .flex()
+                            .flex_col()
+                            .gap(px(14.))
+                            .child(self.render_fader(
+                                t,
+                                FaderKind::Shadows,
+                                "icons/shadows.svg",
+                                "Shadows",
+                                format!("{:+.0}", tone.shadows),
+                                (tone.shadows + 100.0) / 200.0,
+                                tone.shadows.abs() > 0.5,
+                                cx,
+                            ))
+                            .child(self.render_fader(
+                                t,
+                                FaderKind::Highlights,
+                                "icons/highlights.svg",
+                                "Highlights",
+                                format!("{:+.0}", tone.highlights),
+                                (tone.highlights + 100.0) / 200.0,
+                                tone.highlights.abs() > 0.5,
+                                cx,
+                            ))
+                            .child(self.render_fader(
+                                t,
+                                FaderKind::Dehaze,
+                                "icons/dehaze.svg",
+                                "Dehaze",
+                                format!("{:.0}", tone.dehaze),
+                                tone.dehaze / 100.0,
+                                tone.dehaze > 0.5,
+                                cx,
+                            ))
+                            .child(self.render_fader(
+                                t,
+                                FaderKind::Denoise,
+                                "icons/denoise.svg",
+                                "Denoise",
+                                format!("{:.0}", tone.denoise),
+                                tone.denoise / 100.0,
+                                tone.denoise > 0.5,
+                                cx,
+                            ))
+                            .child(self.render_fader(
+                                t,
+                                FaderKind::Detail,
+                                "icons/detail.svg",
+                                "Detail",
+                                format!("{:.0}", tone.detail),
+                                tone.detail / 100.0,
+                                tone.detail > 0.5,
+                                cx,
+                            ))
+                            .child(self.render_fader(
+                                t,
+                                FaderKind::Vibrance,
+                                "icons/vibrance.svg",
+                                "Vibrance",
+                                format!("{:+.0}", tone.vibrance),
+                                (tone.vibrance + 100.0) / 200.0,
+                                tone.vibrance.abs() > 0.5,
+                                cx,
+                            )),
+                    ),
+            )
+            // === 3. BOTTOM (pinned bottom): AI TOOLS (become sliders in-place when active) + PROMPT BOX ===
+            .child(
+                div()
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap(px(10.))
+                    .child(div().w_full().h(px(1.)).mb(px(2.)).bg(t.surface_high()))
                     .children(ai_controls)
                     // Natural-language Fibo 2.0 prompt pill (large crisp placeholder + AI sparkles run icon!)
                     .child(

@@ -2197,10 +2197,10 @@ impl AteljeApp {
     }
 
     pub fn render_darkroom_interactive_now(&mut self, cx: &mut Context<Self>) {
-        // Coalesce high-frequency mouse_move events (~30 FPS cap) so dragging sliders never stalls the UI thread
+        // Coalesce high-frequency mouse_move events (~45 FPS cap) so dragging sliders never stalls the UI thread
         let now = Instant::now();
         if let Some(last) = self.darkroom_last_interactive
-            && now.duration_since(last) < Duration::from_millis(28)
+            && now.duration_since(last) < Duration::from_millis(22)
         {
             cx.notify();
             return;
@@ -2209,25 +2209,44 @@ impl AteljeApp {
         let Some(photo_idx) = self.darkroom_photo_idx else {
             return;
         };
-        let Some(src) = self
-            .darkroom_fast_src
-            .as_ref()
-            .or_else(|| self.full_cache.get(&photo_idx))
-            .cloned()
-        else {
-            return;
-        };
         let mut recipe = self.photos[photo_idx].recipe.clone();
         recipe.normalize_ai_layers();
         if self.darkroom_tab == DarkroomTab::CropDoc {
             recipe.crop_doc.crop_rect = [0.0, 0.0, 1.0, 1.0];
         }
+        if recipe.double_exp.overlay_path.is_some() {
+            self.schedule_darkroom_render(cx);
+            return;
+        }
+        let heavy_pass = recipe.tone.denoise > 0.5
+            || recipe.crop_doc.doc_scan != DocScanMode::Off
+            || recipe.crop_doc.rotation_deg.abs() >= 0.05;
+        let Some(src) = (if heavy_pass {
+            self.darkroom_fast_src
+                .as_ref()
+                .or_else(|| self.full_cache.get(&photo_idx))
+                .cloned()
+        } else {
+            self.full_cache
+                .get(&photo_idx)
+                .or(self.darkroom_fast_src.as_ref())
+                .cloned()
+        }) else {
+            return;
+        };
         let mut ai_imgs = HashMap::new();
         for layer in recipe.active_ai_layers() {
-            if let Some(fast) = self.ai_layer_fast_cache.get(&layer.result_path) {
-                ai_imgs.insert(layer.result_path.clone(), fast.clone());
-            } else if let Some(full) = self.ai_layer_cache.get(&layer.result_path) {
-                ai_imgs.insert(layer.result_path.clone(), full.clone());
+            let chosen = if heavy_pass {
+                self.ai_layer_fast_cache
+                    .get(&layer.result_path)
+                    .or_else(|| self.ai_layer_cache.get(&layer.result_path))
+            } else {
+                self.ai_layer_cache
+                    .get(&layer.result_path)
+                    .or_else(|| self.ai_layer_fast_cache.get(&layer.result_path))
+            };
+            if let Some(im) = chosen {
+                ai_imgs.insert(layer.result_path.clone(), im.clone());
             }
         }
         self.darkroom_generation = self.darkroom_generation.wrapping_add(1);
@@ -4153,7 +4172,7 @@ impl AteljeApp {
 }
 
 fn make_fast_preview_src(rgba: &RgbaImage) -> Arc<RgbaImage> {
-    let max_dim = 640u32;
+    let max_dim = 1440u32;
     if rgba.width() <= max_dim && rgba.height() <= max_dim {
         return Arc::new(rgba.clone());
     }
@@ -4164,7 +4183,7 @@ fn make_fast_preview_src(rgba: &RgbaImage) -> Arc<RgbaImage> {
         rgba,
         nw,
         nh,
-        image::imageops::FilterType::Nearest,
+        image::imageops::FilterType::Triangle,
     ))
 }
 

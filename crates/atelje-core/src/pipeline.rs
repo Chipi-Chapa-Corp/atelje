@@ -3758,40 +3758,61 @@ pub fn make_frosted_base(src: &RgbaImage) -> RgbaImage {
     RgbaImage::from_raw(w as u32, h as u32, out).unwrap_or(small)
 }
 
-/// Renders one frame of the silky Nano-Banana-3-style chromatic-dispersion halftone wave in BGRA.
+/// Renders one frame of the Nano-Banana-3-style liquid-refractive chromatic halftone shader in BGRA.
+///
+/// Uses a continuous 2D domain-warped fluid heightfield `H(u, v, t)` whose spatial gradient `∇H`
+/// both subtly refracts the rotated halftone micro-dot screen and drives true optical RGB
+/// chromatic dispersion — creating organically swirling iridescent ribbons over dark frosted glass.
 pub fn render_gemini_shimmer_bgra(frosted: &RgbaImage, phase: f32) -> RgbaImage {
     let w = frosted.width().max(1) as usize;
     let h = frosted.height().max(1) as usize;
     let src = frosted.as_raw();
     let mut out = vec![255u8; w * h * 4];
 
-    // Fine silky rotated micro-dot matrix (~96 dots across the long edge)
-    let pitch = (w.max(h) as f32 / 96.0).clamp(4.8, 7.2);
+    // Fine rotated micro-dot halftone screen (~92 dots across the long edge)
+    let pitch = (w.max(h) as f32 / 92.0).clamp(4.8, 7.2);
     let inv_pitch = 1.0 / pitch;
-    let angle = 0.36f32; // ~21 deg screen rotation matching lenticular glass
-    let ca = angle.cos();
-    let sa = angle.sin();
+    let grid_angle = 0.44f32; // ~25 deg optical lenticular screen angle
+    let g_ca = grid_angle.cos();
+    let g_sa = grid_angle.sin();
 
-    // Alternating organic sweeping ribbons (2.4s per sweep: BL->TR then TL->BR, continuous zero-gap flow)
-    let sweep_period = 2.4f32;
-    let eval_sweep = |t_raw: f32, diag_axis: f32, perp_axis: f32| -> (f32, f32) {
-        let local = t_raw.rem_euclid(sweep_period * 1.65);
-        if local >= sweep_period {
-            return (0.0, 0.0);
-        }
-        let p = local / sweep_period;
-        // Smooth ease-in-out sweep across [-0.36, 1.78] so the wave enters immediately with no dead pause
-        let eased = p * p * (3.0 - 2.0 * p);
-        let head = -0.36 + 2.14 * eased;
-        // Organic curved S-ribbon warp
-        let curve = 0.18 * (perp_axis * 3.1 + p * 3.6).sin()
-            + 0.09 * (perp_axis * 5.2 - p * 2.2).cos();
-        let dist = (diag_axis + curve) - head;
-        // Soft wide velvety Gaussian ribbon + gentle fade at entry/exit
-        let env = (p * std::f32::consts::PI).sin().powf(0.45);
-        let core = (-(dist * dist) / (0.36 * 0.36)).exp() * env;
-        (core, dist)
-    };
+    // Slowly orbiting fluid flow angle + incommensurate harmonics for organic, never-repetitive motion
+    let t = phase * 1.38;
+    let orb = t * 0.46 + 0.62 * (t * 0.27).sin();
+    let o_ca = orb.cos();
+    let o_sa = orb.sin();
+
+    #[inline]
+    fn fluid_height(u: f32, v: f32, t: f32, o_ca: f32, o_sa: f32) -> f32 {
+        let px = u - 0.5;
+        let py = v - 0.5;
+
+        // First fluid domain warp (smooth large-scale liquid drift)
+        let wx = 0.27 * (py * 3.3 + t * 0.76).sin() + 0.17 * (px * 2.6 - t * 0.54 + 1.1).cos();
+        let wy = 0.27 * (px * 3.1 - t * 0.69 + 0.7).cos() + 0.17 * (py * 2.8 + t * 0.48).sin();
+        let qx = px + wx;
+        let qy = py + wy;
+
+        // Second subtle curl-like fold for S-curves, swirling arcs, and organic valleys
+        let rx = qx + 0.16 * (qy * 4.2 - t * 0.89).sin();
+        let ry = qy + 0.16 * (qx * 3.9 + t * 0.81).cos();
+
+        // Orbiting primary caustic ribbon + secondary counter-drifting harmonic
+        let a1 = rx * o_ca + ry * o_sa;
+        let a2 = -rx * o_sa + ry * o_ca;
+        let w1 = (a1 * 3.5 - t * 1.02 + 0.72 * (a2 * 2.7 + t * 0.61).sin()).sin();
+        let w2 = ((rx * 2.4 - ry * 2.2) + t * 0.68
+            + 0.58 * (rx * 2.2 + ry * 2.6 - t * 0.43).cos())
+        .cos();
+
+        // C-infinity smooth superellipse bevel (zero 45-degree corner creases!)
+        let ax = px * 2.0;
+        let ay = py * 2.0;
+        let edge_r = (ax * ax * ax * ax + ay * ay * ay * ay).powf(0.25);
+        let bevel = ((edge_r - 0.76).max(0.0) / 0.24).powi(2) * 0.26;
+
+        0.58 * w1 + 0.42 * w2 + bevel
+    }
 
     #[inline]
     fn soft_dot(gx: f32, gy: f32, inv_sigma2: f32) -> f32 {
@@ -3803,9 +3824,12 @@ pub fn render_gemini_shimmer_bgra(frosted: &RgbaImage, phase: f32) -> RgbaImage 
 
     #[inline]
     fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
-        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
+        let s = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        s * s * (3.0 - 2.0 * s)
     }
+
+    let eps = 0.014f32;
+    let inv_eps = 1.0 / eps;
 
     out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
         let yf = y as f32 + 0.5;
@@ -3817,68 +3841,66 @@ pub fn render_gemini_shimmer_bgra(frosted: &RgbaImage, phase: f32) -> RgbaImage 
             let u = xf / w as f32;
             let i = row_off + x * 4;
 
-            // Deep velvety dark frosted photo underneath (subtle ambient glow, never harsh)
-            let br = (src[i] as f32 / 255.0) * 0.15 + 0.048;
-            let bg = (src[i + 1] as f32 / 255.0) * 0.15 + 0.048;
-            let bb = (src[i + 2] as f32 / 255.0) * 0.16 + 0.052;
+            // Deep obsidian velvety frosted photo underneath
+            let br = (src[i] as f32 / 255.0) * 0.13 + 0.044;
+            let bg = (src[i + 1] as f32 / 255.0) * 0.13 + 0.044;
+            let bb = (src[i + 2] as f32 / 255.0) * 0.14 + 0.048;
 
-            // Sweep A: bottom-left -> top-right; Sweep B (offset by 0.85 * period): top-left -> bottom-right
-            let d_a = u * 0.72 + (1.0 - v) * 0.72;
-            let p_a = u * 0.70 - (1.0 - v) * 0.70;
-            let (w_a, dist_a) = eval_sweep(phase, d_a, p_a);
+            // Evaluate continuous 2D liquid heightfield & its exact gradient ∇H
+            let h0 = fluid_height(u, v, t, o_ca, o_sa);
+            let gx = (fluid_height(u + eps, v, t, o_ca, o_sa) - h0) * inv_eps;
+            let gy = (fluid_height(u, v + eps, t, o_ca, o_sa) - h0) * inv_eps;
+            let grad_mag = (gx * gx + gy * gy).sqrt();
 
-            let d_b = u * 0.72 + v * 0.72;
-            let p_b = u * 0.70 - v * 0.70;
-            let (w_b, dist_b) = eval_sweep(phase + sweep_period * 0.825, d_b, p_b);
-
-            let (wave, d_wave) = if w_a >= w_b {
-                (w_a.max(w_b * 0.68).min(1.0), dist_a)
-            } else {
-                (w_b.max(w_a * 0.68).min(1.0), dist_b)
-            };
-
-            // Soft feathered outer edge fade + subtle optical edge-bevel refraction
+            // Soft feathered outer edge fade (dreamy rounded glass halo)
             let edge_min = u.min(1.0 - u).min(edge_v);
-            let outer_fade = smoothstep(0.0, 0.044, edge_min);
-            let bevel_glow = smoothstep(0.10, 0.015, edge_min) * outer_fade * 0.34;
+            let outer_fade = smoothstep(0.0, 0.052, edge_min);
 
-            let intensity = ((wave * 0.90 + bevel_glow * (0.25 + 0.75 * wave)) * outer_fade)
-                .clamp(0.0, 1.0);
+            // High-contrast organic luminous ribbon over deep obsidian valleys
+            let wave = smoothstep(-0.08, 0.88, h0);
+            let wave_soft = smoothstep(-0.28, 0.72, h0);
+            let intensity = (wave * outer_fade).clamp(0.0, 1.0);
 
-            // Rotated micro-dot coordinates with pearlescent optical RGB prism dispersion
-            let rx = (xf * ca - yf * sa) * inv_pitch;
-            let ry = (xf * sa + yf * ca) * inv_pitch;
-            let shoulder = (1.0 - wave).clamp(0.0, 1.0);
-            let rim_disp = smoothstep(0.16, 0.02, edge_min) * 0.16;
-            let disp = 0.18 + 0.15 * shoulder + rim_disp;
-            // Radial direction gently bends dispersion toward the edges like curved optical glass
-            let dir_x = (u - 0.5) * 1.45 + 0.52;
-            let dir_y = (v - 0.5) * 1.45 - 0.48;
-            let dir_len = (dir_x * dir_x + dir_y * dir_y).sqrt().max(0.25);
-            let dx = (dir_x / dir_len) * disp;
-            let dy = (dir_y / dir_len) * disp;
+            // Liquid glass refraction subtly bends the halftone dot grid along ∇H
+            let bx = xf + gx * 1.85;
+            let by = yf + gy * 1.85;
+            let rx = (bx * g_ca - by * g_sa) * inv_pitch;
+            let ry = (bx * g_sa + by * g_ca) * inv_pitch;
 
-            // Soft Gaussian bokeh micro-dots (silky lenticular glass feel)
-            let sigma = 0.19 + 0.12 * intensity;
+            // Optical RGB chromatic dispersion driven by wave gradient + radial lens curve
+            let raw_dx = gx * 0.095 + (u - 0.5) * 0.24 + 0.14;
+            let raw_dy = gy * 0.095 + (v - 0.5) * 0.24 - 0.12;
+            let raw_len = (raw_dx * raw_dx + raw_dy * raw_dy).sqrt().max(1e-4);
+            let rim_boost = smoothstep(0.16, 0.02, edge_min) * 0.12;
+            let disp_len = (0.20 + 0.10 * (1.0 - wave) + 0.045 * grad_mag.min(3.5) + rim_boost)
+                .clamp(0.18, 0.42);
+            let dx = (raw_dx / raw_len) * disp_len;
+            let dy = (raw_dy / raw_len) * disp_len;
+
+            // Soft Gaussian bokeh micro-dots with triangular RGB subpixel prism (mint-green, cobalt-violet, rose)
+            let sigma = 0.175 + 0.115 * intensity;
             let inv_sigma2 = 1.0 / (2.0 * sigma * sigma);
+            let gx_off = -0.35 * dx - 0.62 * dy;
+            let gy_off = 0.62 * dx - 0.35 * dy;
             let dr = soft_dot(rx - dx, ry - dy, inv_sigma2);
-            let dg = soft_dot(rx, ry, inv_sigma2);
+            let dg = soft_dot(rx + gx_off, ry + gy_off, inv_sigma2);
             let db = soft_dot(rx + dx, ry + dy, inv_sigma2);
 
-            // Delicate iridescent pastel prism sheen across the wave shoulders & curved glass rim
-            let fringe = (-(d_wave.abs() - 0.28).powi(2) / (0.22 * 0.22)).exp();
-            let side = (d_wave * 2.4).clamp(-1.0, 1.0);
-            let tint_r = 0.90 + 0.22 * fringe * (0.5 + 0.5 * side);
-            let tint_g = 0.92 + 0.10 * wave;
-            let tint_b = 0.96 + 0.24 * fringe * (0.5 - 0.5 * side);
+            // Delicate iridescent caustic edge glow along steep wave shoulders (cobalt/violet & rose/mint)
+            let shoulder = wave_soft * (1.0 - wave * 0.85) * outer_fade;
+            let slope_factor = smoothstep(0.4, 3.2, grad_mag);
+            let phase_tint = (gx - gy).clamp(-2.0, 2.0) * 0.5;
+            let caustic_r = shoulder * slope_factor * (0.08 + 0.08 * phase_tint.max(0.0));
+            let caustic_g = shoulder * slope_factor * 0.07;
+            let caustic_b = shoulder * slope_factor * (0.11 + 0.10 * (-phase_tint).max(0.0));
 
-            let veil = intensity * 0.11;
-            let dot_gain = intensity * 0.46;
+            // Muted velvety pearl-silver peak (~0.62 max, never harsh blown-out white)
+            let veil = intensity * 0.085;
+            let dot_gain = (0.04 * wave_soft * outer_fade) + intensity * 0.50;
 
-            // Gentle filmic shoulder so peaks stay silky pearl-silver (~0.62 max) instead of blown-out white
-            let r = (br + veil * 0.86 + dr * dot_gain * tint_r).clamp(0.0, 0.88);
-            let g = (bg + veil * 0.88 + dg * dot_gain * tint_g).clamp(0.0, 0.88);
-            let b = (bb + veil * 0.94 + db * dot_gain * tint_b).clamp(0.0, 0.92);
+            let r = (br + veil * 0.88 + caustic_r + dr * dot_gain * 1.02).clamp(0.0, 0.84);
+            let g = (bg + veil * 0.90 + caustic_g + dg * dot_gain * 0.99).clamp(0.0, 0.84);
+            let b = (bb + veil * 0.96 + caustic_b + db * dot_gain * 1.05).clamp(0.0, 0.88);
 
             let o = x * 4;
             row[o] = (b * 255.0).round() as u8;

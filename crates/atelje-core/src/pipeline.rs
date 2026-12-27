@@ -221,7 +221,7 @@ impl MaskData {
     }
 
     pub fn new_for_image(img_w: u32, img_h: u32) -> Self {
-        let max_side = 768.0f32;
+        let max_side = 1536.0f32;
         let sw = img_w.max(1) as f32;
         let sh = img_h.max(1) as f32;
         let scale = (max_side / sw.max(sh)).min(1.0);
@@ -348,29 +348,82 @@ impl MaskData {
         let target = if add ^ self.inverted { 255u8 } else { 0u8 };
 
         if is_lasso_loop {
-            let poly: Vec<(f32, f32)> = points.iter().map(|&(u, v)| (u * w, v * h)).collect();
-            let y0 = (min_v * h).floor().max(0.0) as usize;
-            let y1 = (max_v * h).ceil().min(h - 1.0) as usize;
+            // Smooth Catmull-Rom spline subdivision + 4x4 supersampled anti-aliased polygon fill
+            let raw: Vec<(f32, f32)> = points.iter().map(|&(u, v)| (u * w, v * h)).collect();
+            let mut poly = Vec::with_capacity(raw.len() * 4);
+            let rn = raw.len();
+            for i in 0..rn {
+                let p0 = raw[(i + rn - 1) % rn];
+                let p1 = raw[i];
+                let p2 = raw[(i + 1) % rn];
+                let p3 = raw[(i + 2) % rn];
+                let seg_len = ((p2.0 - p1.0).powi(2) + (p2.1 - p1.1).powi(2)).sqrt();
+                let subdiv = (seg_len / 5.0).ceil().clamp(1.0, 8.0) as usize;
+                for s in 0..subdiv {
+                    let t = s as f32 / subdiv as f32;
+                    let t2 = t * t;
+                    let t3 = t2 * t;
+                    let sx = 0.5
+                        * ((2.0 * p1.0)
+                            + (-p0.0 + p2.0) * t
+                            + (2.0 * p0.0 - 5.0 * p1.0 + 4.0 * p2.0 - p3.0) * t2
+                            + (-p0.0 + 3.0 * p1.0 - 3.0 * p2.0 + p3.0) * t3);
+                    let sy = 0.5
+                        * ((2.0 * p1.1)
+                            + (-p0.1 + p2.1) * t
+                            + (2.0 * p0.1 - 5.0 * p1.1 + 4.0 * p2.1 - p3.1) * t2
+                            + (-p0.1 + 3.0 * p1.1 - 3.0 * p2.1 + p3.1) * t3);
+                    poly.push((sx, sy));
+                }
+            }
+            let y0 = ((min_v * h).floor() as isize - 2).max(0) as usize;
+            let y1 = ((max_v * h).ceil() as usize + 2).min(self.height as usize - 1);
             let iw = self.width as usize;
             let mut xs = Vec::with_capacity(32);
+            let mut row_cov = vec![0u8; iw];
+            let pn = poly.len();
             for y in y0..=y1 {
-                let py = y as f32 + 0.5;
-                xs.clear();
-                let n = poly.len();
-                for i in 0..n {
-                    let (x1, y1p) = poly[i];
-                    let (x2, y2p) = poly[(i + 1) % n];
-                    if (y1p <= py && y2p > py) || (y2p <= py && y1p > py) {
-                        let t = (py - y1p) / (y2p - y1p);
-                        xs.push(x1 + t * (x2 - x1));
+                row_cov.fill(0);
+                for sy in 0..4 {
+                    let py = y as f32 + (sy as f32 + 0.5) * 0.25;
+                    xs.clear();
+                    for i in 0..pn {
+                        let (x1, y1p) = poly[i];
+                        let (x2, y2p) = poly[(i + 1) % pn];
+                        if (y1p <= py && y2p > py) || (y2p <= py && y1p > py) {
+                            let t = (py - y1p) / (y2p - y1p);
+                            xs.push(x1 + t * (x2 - x1));
+                        }
+                    }
+                    xs.sort_by(|a, b| a.total_cmp(b));
+                    for [xa_f, xb_f] in xs.as_chunks::<2>().0 {
+                        let xa = (xa_f.floor() as isize).max(0) as usize;
+                        let xb = (xb_f.ceil() as usize).min(iw - 1);
+                        for (x, cov_slot) in row_cov.iter_mut().enumerate().take(xb + 1).skip(xa) {
+                            let fx = x as f32;
+                            let mut hits = 0u8;
+                            for sx in 0..4 {
+                                let px = fx + (sx as f32 + 0.5) * 0.25;
+                                if px >= *xa_f && px <= *xb_f {
+                                    hits += 1;
+                                }
+                            }
+                            *cov_slot = cov_slot.saturating_add(hits);
+                        }
                     }
                 }
-                xs.sort_by(|a, b| a.total_cmp(b));
-                for [xa_f, xb_f] in xs.as_chunks::<2>().0 {
-                    let xa = xa_f.floor().max(0.0) as usize;
-                    let xb = xb_f.ceil().min((iw - 1) as f32) as usize;
-                    for x in xa..=xb {
-                        self.alpha[y * iw + x] = target;
+                let row_off = y * iw;
+                for (x, &hits) in row_cov.iter().enumerate() {
+                    if hits > 0 {
+                        let cov = (hits as f32 / 16.0).clamp(0.0, 1.0);
+                        let idx = row_off + x;
+                        let cur = self.alpha[idx] as f32;
+                        let next = if target == 255 {
+                            cur.max(cov * 255.0)
+                        } else {
+                            cur * (1.0 - cov)
+                        };
+                        self.alpha[idx] = next.round().clamp(0.0, 255.0) as u8;
                     }
                 }
             }
@@ -1183,46 +1236,57 @@ pub fn render_edited(
                     b = b + (bb - b) * op;
                 }
 
-                // Silky anti-aliased mobile-style selection overlay: soft luminous fill + crisp 1.5px rim
+                // Hi-res subpixel-antialiased modern selection: subtle frosted tint + razor-thin 1.25px luminous hairline
                 if let (Some(tint_rgb), Some(mk)) = (show_mask_tint, mask) {
                     let tr = ((tint_rgb >> 16) & 0xFF) as f32 / 255.0;
                     let tg = ((tint_rgb >> 8) & 0xFF) as f32 / 255.0;
                     let tb = (tint_rgb & 0xFF) as f32 / 255.0;
-                    let step_px = (w.max(h) as f32 / 900.0).clamp(0.75, 1.8);
-                    let du = step_px / w.max(1) as f32;
-                    let dv = step_px / h.max(1) as f32;
+                    let du = 1.0 / w.max(1) as f32;
+                    let dv = 1.0 / h.max(1) as f32;
                     let m_c = mk.sample(u, v);
-                    let inside = ((m_c - 0.38) / 0.24).clamp(0.0, 1.0);
-                    let fill_a = inside * 0.26;
-                    r = r * (1.0 - fill_a) + (0.55 * tr + 0.45 * 0.56) * fill_a;
-                    g = g * (1.0 - fill_a) + (0.55 * tg + 0.45 * 0.72) * fill_a;
-                    b = b * (1.0 - fill_a) + (0.55 * tb + 0.45 * 1.0) * fill_a;
-
                     let m_l = mk.sample(u - du, v);
                     let m_r = mk.sample(u + du, v);
                     let m_u = mk.sample(u, v - dv);
                     let m_d = mk.sample(u, v + dv);
-                    let grad = ((m_r - m_l).powi(2) + (m_d - m_u).powi(2)).sqrt();
-                    let rim = (grad * 1.45).clamp(0.0, 1.0);
-                    let halo = if m_c < 0.42 {
-                        let o_max = mk
-                            .sample(u - du * 1.9, v)
-                            .max(mk.sample(u + du * 1.9, v))
-                            .max(mk.sample(u, v - dv * 1.9))
-                            .max(mk.sample(u, v + dv * 1.9));
-                        ((o_max - 0.45) * 1.2).clamp(0.0, 0.35)
+                    let gx = (m_r - m_l) * 0.5;
+                    let gy = (m_d - m_u) * 0.5;
+                    let grad = (gx * gx + gy * gy).sqrt();
+                    let signed_px = if grad > 1e-4 {
+                        (m_c - 0.5) / grad
+                    } else if m_c >= 0.5 {
+                        10.0
                     } else {
-                        0.0
+                        -10.0
                     };
-                    if halo > 0.01 {
-                        r *= 1.0 - halo;
-                        g *= 1.0 - halo;
-                        b *= 1.0 - halo;
+
+                    // Subtle modern glass shimmer inside selection (gentle cool-iridescent veil)
+                    let inside = (signed_px + 0.5).clamp(0.0, 1.0);
+                    if inside > 0.001 {
+                        let diag_sheen = 0.5 + 0.5 * ((u * 5.0 + v * 4.0).sin());
+                        let fill_a = inside * (0.14 + 0.05 * diag_sheen);
+                        let sr = 0.62 * tr + 0.38 * (0.70 + 0.16 * diag_sheen);
+                        let sg = 0.62 * tg + 0.38 * (0.80 + 0.12 * (1.0 - diag_sheen));
+                        let sb = 0.62 * tb + 0.38 * 1.0;
+                        r = r * (1.0 - fill_a) + sr * fill_a;
+                        g = g * (1.0 - fill_a) + sg * fill_a;
+                        b = b * (1.0 - fill_a) + sb * fill_a;
                     }
-                    if rim > 0.04 {
-                        let a = (rim * 0.90).clamp(0.0, 0.90);
-                        r = r * (1.0 - a) + 0.97 * a;
-                        g = g * (1.0 - a) + 0.98 * a;
+
+                    // Hairline outer contrast shadow (1.5px outside edge) so white hairline pops on bright skies
+                    if signed_px < 0.0 && signed_px > -2.4 {
+                        let sh = ((2.4 + signed_px) / 2.4).powi(2) * 0.34;
+                        r *= 1.0 - sh;
+                        g *= 1.0 - sh;
+                        b *= 1.0 - sh;
+                    }
+
+                    // Razor-thin subpixel-antialiased 1.2px luminous hairline right on the 0.5 contour
+                    let edge_dist = signed_px.abs();
+                    if edge_dist < 1.35 {
+                        let rim = (1.0 - ((edge_dist - 0.35).max(0.0) / 1.0)).clamp(0.0, 1.0);
+                        let a = rim * rim * 0.92;
+                        r = r * (1.0 - a) + 0.98 * a;
+                        g = g * (1.0 - a) + 0.99 * a;
                         b = b * (1.0 - a) + 1.00 * a;
                     }
                 }
@@ -2882,6 +2946,14 @@ pub struct AiEditRequest<'a> {
 }
 
 pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<AiRunOutcome> {
+    run_flux2_ai_edit_inner(req, None, None)
+}
+
+fn run_flux2_ai_edit_inner(
+    req: AiEditRequest<'_>,
+    composite_base: Option<&RgbaImage>,
+    composite_mask: Option<&MaskData>,
+) -> Result<AiRunOutcome> {
     let AiEditRequest {
         src_path,
         src_img,
@@ -3136,32 +3208,39 @@ pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<AiRunOutcome> {
         fraction: 0.96,
     });
 
-    let crop_processed = if let Some(m) = mask {
+    let base_img = composite_base.unwrap_or(src_img);
+    let comp_m = composite_mask.or(mask);
+    let align_src: RgbaImage = match crop_rect {
+        Some((cx, cy, cw, ch)) => image::imageops::crop_imm(base_img, cx, cy, cw, ch).to_image(),
+        None => base_img.clone(),
+    };
+
+    let crop_processed = if let Some(m) = comp_m {
         // Mask-border ring Oklab lock prevents color/exposure drift & tonal seams inside masks!
         align_oklab_to_mask_border(
-            &work_src,
+            &align_src,
             &gen_rgba,
             m,
             crop_rect,
-            src_img.width(),
-            src_img.height(),
+            base_img.width(),
+            base_img.height(),
         )
     } else {
         match kind {
-            AiEditKind::DeShadow => apply_oklab_color_anchor(&work_src, &gen_rgba, true),
-            AiEditKind::AiDenoise => apply_oklab_global_color_match(&work_src, &gen_rgba),
+            AiEditKind::DeShadow => apply_oklab_color_anchor(&align_src, &gen_rgba, true),
+            AiEditKind::AiDenoise => apply_oklab_global_color_match(&align_src, &gen_rgba),
             AiEditKind::DeGlare
             | AiEditKind::AiLight
             | AiEditKind::AutoFix
             | AiEditKind::AiRefine
             | AiEditKind::CustomPrompt => {
-                if gen_rgba.width() == work_src.width() && gen_rgba.height() == work_src.height() {
+                if gen_rgba.width() == align_src.width() && gen_rgba.height() == align_src.height() {
                     gen_rgba
                 } else {
                     image::imageops::resize(
                         &gen_rgba,
-                        work_src.width(),
-                        work_src.height(),
+                        align_src.width(),
+                        align_src.height(),
                         image::imageops::FilterType::Lanczos3,
                     )
                 }
@@ -3170,15 +3249,15 @@ pub fn run_flux2_ai_edit(req: AiEditRequest<'_>) -> Result<AiRunOutcome> {
     };
 
     let full_processed = if let Some((cx, cy, _, _)) = crop_rect {
-        let mut canvas = src_img.clone();
+        let mut canvas = base_img.clone();
         image::imageops::replace(&mut canvas, &crop_processed, cx as i64, cy as i64);
         canvas
     } else {
         crop_processed
     };
 
-    let final_img = if let Some(m) = mask {
-        composite_through_mask(src_img, &full_processed, m)
+    let final_img = if let Some(m) = comp_m {
+        composite_through_mask(base_img, &full_processed, m)
     } else {
         full_processed
     };
@@ -3267,37 +3346,35 @@ pub fn erase_masked_object(req: EraseRequest<'_>) -> Result<AiRunOutcome> {
     }
 
     if use_fibo2_erase {
-        let dilated = mask.dilated(0.016);
-        let painted = paint_magenta_mask(src_img, &dilated);
+        // Paint magenta wider (2.4%) than the inner composite mask (1.0%) so ANY 1-4px magenta
+        // transition rim around the cue edge lies strictly outside the composited region!
+        let paint_mask = mask.dilated(0.024);
+        let comp_mask = mask.dilated(0.010);
+        let painted = paint_magenta_mask(src_img, &paint_mask);
         let erase_prompt = "Remove everything covered by the solid bright magenta mask cleanly and reconstruct the natural background seamlessly, matching surrounding textures, geometry, and lighting. Keep all unmasked areas completely identical.";
-        if let Ok(outcome) = run_flux2_ai_edit(AiEditRequest {
-            src_path,
-            src_img: &painted,
-            kind: AiEditKind::CustomPrompt,
-            custom_prompt: Some(erase_prompt),
-            mask: Some(&dilated),
-            toolchain,
-            vram_profile,
-            backend,
-            ai_model: AiModelChoice::Fibo2EditTurbo,
-            warm_ai_server,
-            out_dir,
-            cancel,
-            on_progress,
-        }) {
+        if let Ok(outcome) = run_flux2_ai_edit_inner(
+            AiEditRequest {
+                src_path,
+                src_img: &painted,
+                kind: AiEditKind::CustomPrompt,
+                custom_prompt: Some(erase_prompt),
+                mask: Some(&paint_mask),
+                toolchain,
+                vram_profile,
+                backend,
+                ai_model: AiModelChoice::Fibo2EditTurbo,
+                warm_ai_server,
+                out_dir,
+                cancel,
+                on_progress,
+            },
+            Some(src_img),
+            Some(&comp_mask),
+        ) {
             match outcome {
                 AiRunOutcome::Cancelled => return Ok(AiRunOutcome::Cancelled),
                 AiRunOutcome::Completed { path, from_cache } => {
-                    let edited = image::open(&path)?.to_rgba8();
-                    let aligned = align_oklab_to_mask_border(
-                        src_img,
-                        &edited,
-                        &dilated,
-                        None,
-                        src_img.width(),
-                        src_img.height(),
-                    );
-                    let final_img = composite_through_mask(src_img, &aligned, &dilated);
+                    let final_img = image::open(&path)?.to_rgba8();
                     final_img.save(&cache_path)?;
                     return Ok(AiRunOutcome::Completed {
                         path: cache_path,
@@ -3605,13 +3682,13 @@ fn fast_diffusion_inpaint(src: &RgbaImage, mask: &MaskData) -> RgbaImage {
     out
 }
 
-/// Builds a compact aspect-matched Gaussian-frosted base image (~192px) for the AI shimmer canvas.
+/// Builds an aspect-matched dark Gaussian-frosted base (~384px) for the chromatic halftone AI wave.
 pub fn make_frosted_base(src: &RgbaImage) -> RgbaImage {
     let sw = src.width().max(1);
     let sh = src.height().max(1);
-    let scale = (192.0 / sw.max(sh) as f32).min(1.0);
-    let w = (sw as f32 * scale).round().clamp(48.0, 192.0) as usize;
-    let h = (sh as f32 * scale).round().clamp(48.0, 192.0) as usize;
+    let scale = (384.0 / sw.max(sh) as f32).min(1.0);
+    let w = (sw as f32 * scale).round().clamp(96.0, 384.0) as usize;
+    let h = (sh as f32 * scale).round().clamp(96.0, 384.0) as usize;
     let small = image::imageops::resize(src, w as u32, h as u32, image::imageops::FilterType::Triangle);
     let raw = small.as_raw();
     let n = w * h;
@@ -3623,7 +3700,7 @@ pub fn make_frosted_base(src: &RgbaImage) -> RgbaImage {
         cg[i] = raw[i * 4 + 1] as f32 / 255.0;
         cb[i] = raw[i * 4 + 2] as f32 / 255.0;
     }
-    let rad = (w.max(h) / 36).clamp(3, 6);
+    let rad = (w.max(h) / 28).clamp(5, 14);
     for _ in 0..2 {
         cr = box_blur_f32(&cr, w, h, rad);
         cg = box_blur_f32(&cg, w, h, rad);
@@ -3638,88 +3715,172 @@ pub fn make_frosted_base(src: &RgbaImage) -> RgbaImage {
     RgbaImage::from_raw(w as u32, h as u32, out).unwrap_or(small)
 }
 
-/// Renders one silky, zero-hard-edge Gemini-style iridescent frosted shimmer frame in BGRA (<0.5ms).
+/// Renders one frame of the Nano-Banana-style RGB chromatic-dispersion halftone wave in BGRA.
 pub fn render_gemini_shimmer_bgra(frosted: &RgbaImage, phase: f32) -> RgbaImage {
     let w = frosted.width().max(1) as usize;
     let h = frosted.height().max(1) as usize;
     let src = frosted.as_raw();
     let mut out = vec![255u8; w * h * 4];
 
-    // 4 huge ultra-soft Gaussian aurora lights (Gemini blue, violet, aqua, warm rose)
-    let lights: [(f32, f32, f32, [f32; 3]); 4] = [
-        (
-            0.28 + 0.26 * (phase * 0.72).sin(),
-            0.30 + 0.24 * (phase * 0.56).cos(),
-            0.22,
-            [0.36, 0.58, 0.98],
-        ),
-        (
-            0.72 + 0.24 * (phase * 0.62 + 1.4).cos(),
-            0.66 + 0.24 * (phase * 0.52 + 0.7).sin(),
-            0.24,
-            [0.64, 0.44, 0.96],
-        ),
-        (
-            0.52 + 0.30 * (phase * 0.48 + 2.5).sin(),
-            0.24 + 0.22 * (phase * 0.66 + 1.1).cos(),
-            0.20,
-            [0.34, 0.84, 0.90],
-        ),
-        (
-            0.34 + 0.28 * (phase * 0.54 + 3.6).cos(),
-            0.74 + 0.20 * (phase * 0.60 + 0.4).sin(),
-            0.22,
-            [0.88, 0.46, 0.68],
-        ),
-    ];
+    // Fine rotated halftone dot matrix (~6.0px pitch at 384px -> crisp prismatic micro-dots)
+    let pitch = (w.max(h) as f32 / 64.0).clamp(4.2, 6.8);
+    let inv_pitch = 1.0 / pitch;
+    let angle = 0.28f32; // ~16 deg rotated screen
+    let ca = angle.cos();
+    let sa = angle.sin();
 
-    let sweep_pos = ((phase * 0.44) % 1.9) - 0.35;
-    let inv_sweep_w2 = 1.0 / (0.18 * 0.18);
-    let breathe = 0.88 + 0.12 * (phase * 1.9).sin();
+    // Sweeping organic diagonal light wave (cycles cleanly bottom-left -> top-right)
+    let cyc = (phase * 0.42) % 2.2 - 0.55;
+    let t1 = phase * 0.85;
+    let t2 = phase * 0.58;
+
+    #[inline]
+    fn dot_cell(gx: f32, gy: f32, radius: f32) -> f32 {
+        let fx = gx - gx.floor() - 0.5;
+        let fy = gy - gy.floor() - 0.5;
+        let d = (fx * fx + fy * fy).sqrt();
+        ((radius - d) / 0.16).clamp(0.0, 1.0)
+    }
 
     out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row)| {
-        let v = (y as f32 + 0.5) / h as f32;
+        let yf = y as f32 + 0.5;
+        let v = yf / h as f32;
         let row_off = y * w * 4;
         for x in 0..w {
-            let u = (x as f32 + 0.5) / w as f32;
+            let xf = x as f32 + 0.5;
+            let u = xf / w as f32;
             let i = row_off + x * 4;
-            let br = (src[i] as f32 / 255.0) * 0.68;
-            let bg = (src[i + 1] as f32 / 255.0) * 0.68;
-            let bb = (src[i + 2] as f32 / 255.0) * 0.70;
 
-            let mut gr = 0.0f32;
-            let mut gg = 0.0f32;
-            let mut gb = 0.0f32;
-            for &(lx, ly, inv_s2, col) in &lights {
-                let dx = u - lx;
-                let dy = v - ly;
-                let g = (-(dx * dx + dy * dy) / inv_s2).exp() * 0.36 * breathe;
-                gr += col[0] * g;
-                gg += col[1] * g;
-                gb += col[2] * g;
-            }
+            // Deep dark frosted glass photo underneath (soft vignette, breathing gently)
+            let ex = (u - 0.5) * 2.0;
+            let ey = (v - 0.5) * 2.0;
+            let edge_glow = ((ex * ex + ey * ey).sqrt() - 0.68).clamp(0.0, 0.7) * 0.42;
 
-            let diag = u * 0.72 + v * 0.48 - sweep_pos;
-            let sheen = (-(diag * diag) * inv_sweep_w2).exp() * 0.24;
-            gr = (gr + sheen * 0.92).clamp(0.0, 0.88);
-            gg = (gg + sheen * 0.96).clamp(0.0, 0.88);
-            gb = (gb + sheen * 1.00).clamp(0.0, 0.92);
+            let br = (src[i] as f32 / 255.0) * 0.24 + 0.045;
+            let bg = (src[i + 1] as f32 / 255.0) * 0.24 + 0.045;
+            let bb = (src[i + 2] as f32 / 255.0) * 0.25 + 0.050;
 
-            // Screen blend for dreamy luminous frosted glass look
-            let r = 1.0 - (1.0 - br) * (1.0 - gr);
-            let g = 1.0 - (1.0 - bg) * (1.0 - gg);
-            let b = 1.0 - (1.0 - bb) * (1.0 - gb);
+            // Organic curved diagonal wavefront + trailing edge halo
+            let warp = 0.14 * (u * 3.1 - t1).sin() * (v * 2.8 + t2).cos()
+                + 0.08 * ((u - v) * 3.6 + t2 * 1.2).sin();
+            let diag = (u * 0.72 + (1.0 - v) * 0.68) + warp;
+            let d_main = diag - cyc;
+            let d_wrap = diag - (cyc - 2.2);
+            let d_wave = if d_main.abs() < d_wrap.abs() { d_main } else { d_wrap };
+
+            let wave = (-(d_wave * d_wave) / (0.28 * 0.28)).exp();
+            let intensity = (wave * 0.94 + edge_glow * (0.35 + 0.65 * wave)).clamp(0.0, 1.0);
+
+            // Rotated dot-grid coordinates with RGB chromatic subpixel dispersion!
+            let rx = (xf * ca - yf * sa) * inv_pitch;
+            let ry = (xf * sa + yf * ca) * inv_pitch;
+            let disp = 0.22 + 0.14 * (1.0 - wave);
+            let dot_r_sz = 0.18 + 0.24 * intensity;
+
+            let dr = dot_cell(rx - disp, ry - disp * 0.45, dot_r_sz);
+            let dg = dot_cell(rx, ry + disp * 0.35, dot_r_sz);
+            let db = dot_cell(rx + disp, ry - disp * 0.20, dot_r_sz);
+
+            // Subtle iridescent spectral fringe at wavefront shoulders, luminous silver-white at crest
+            let shoulder = (-(d_wave.abs() - 0.24).powi(2) / (0.14 * 0.14)).exp();
+            let tint_r = 0.88 + 0.18 * shoulder * (d_wave.signum() * 0.5 + 0.5);
+            let tint_g = 0.90 + 0.10 * wave;
+            let tint_b = 0.94 + 0.18 * shoulder * (-d_wave.signum() * 0.5 + 0.5);
+
+            // Soft milky veil beneath the dots inside the wave
+            let veil = intensity * 0.24;
+            let dot_gain = intensity * 0.68;
+
+            let r = (br + veil * 0.86 + dr * dot_gain * tint_r).clamp(0.0, 1.0);
+            let g = (bg + veil * 0.88 + dg * dot_gain * tint_g).clamp(0.0, 1.0);
+            let b = (bb + veil * 0.94 + db * dot_gain * tint_b).clamp(0.0, 1.0);
 
             // Direct BGRA output for zero-copy GPUI RenderImage
             let o = x * 4;
-            row[o] = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
-            row[o + 1] = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
-            row[o + 2] = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
+            row[o] = (b * 255.0).round() as u8;
+            row[o + 1] = (g * 255.0).round() as u8;
+            row[o + 2] = (r * 255.0).round() as u8;
             row[o + 3] = 255;
         }
     });
 
     RgbaImage::from_raw(w as u32, h as u32, out).unwrap_or_else(|| frosted.clone())
+}
+
+/// Renders a smooth, anti-aliased thin glowing stroke curve in BGRA for live selection dragging.
+pub fn render_live_stroke_bgra(
+    w: u32,
+    h: u32,
+    points: &[(f32, f32)],
+    add: bool,
+) -> RgbaImage {
+    let w = w.clamp(64, 1400) as usize;
+    let h = h.clamp(64, 1400) as usize;
+    let mut out = vec![0u8; w * h * 4];
+    if points.is_empty() {
+        return RgbaImage::from_raw(w as u32, h as u32, out).unwrap();
+    }
+    let wf = w as f32;
+    let hf = h as f32;
+    let (cr, cg, cb) = if add {
+        (248.0f32, 250.0f32, 255.0f32)
+    } else {
+        (255.0f32, 130.0f32, 130.0f32)
+    };
+    let draw_seg = |out: &mut [u8], x0: f32, y0: f32, x1: f32, y1: f32| {
+        let min_x = (x0.min(x1).floor() as isize - 4).max(0) as usize;
+        let max_x = (x0.max(x1).ceil() as usize + 4).min(w - 1);
+        let min_y = (y0.min(y1).floor() as isize - 4).max(0) as usize;
+        let max_y = (y0.max(y1).ceil() as usize + 4).min(h - 1);
+        let vx = x1 - x0;
+        let vy = y1 - y0;
+        let vlen2 = (vx * vx + vy * vy).max(1e-6);
+        for y in min_y..=max_y {
+            let py = y as f32 + 0.5;
+            for x in min_x..=max_x {
+                let px = x as f32 + 0.5;
+                let t = (((px - x0) * vx + (py - y0) * vy) / vlen2).clamp(0.0, 1.0);
+                let dx = px - (x0 + vx * t);
+                let dy = py - (y0 + vy * t);
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist < 3.2 {
+                    let core = (1.0 - ((dist - 0.55).max(0.0) / 0.95)).clamp(0.0, 1.0);
+                    let halo = (1.0 - (dist / 3.2)).clamp(0.0, 1.0).powi(2) * 0.48;
+                    let a = core.max(halo);
+                    let o = (y * w + x) * 4;
+                    let old_a = out[o + 3] as f32 / 255.0;
+                    if a > old_a {
+                        let mix_core = if a > 1e-3 { (core / a).clamp(0.0, 1.0) } else { 0.0 };
+                        let r = cr * mix_core;
+                        let g = cg * mix_core;
+                        let b = cb * mix_core;
+                        // BGRA premultiplied-friendly alpha for crisp GPUI compositing
+                        out[o] = b.round() as u8;
+                        out[o + 1] = g.round() as u8;
+                        out[o + 2] = r.round() as u8;
+                        out[o + 3] = (a * 255.0).round() as u8;
+                    }
+                }
+            }
+        }
+    };
+
+    if points.len() == 1 {
+        let x0 = points[0].0 * wf;
+        let y0 = points[0].1 * hf;
+        draw_seg(&mut out, x0, y0, x0 + 0.1, y0 + 0.1);
+    } else {
+        for win in points.windows(2) {
+            draw_seg(
+                &mut out,
+                win[0].0 * wf,
+                win[0].1 * hf,
+                win[1].0 * wf,
+                win[1].1 * hf,
+            );
+        }
+    }
+    RgbaImage::from_raw(w as u32, h as u32, out).unwrap()
 }
 
 /// Converts standard RGBA image to GPUI's BGRA pixel order in place.
@@ -4176,5 +4337,60 @@ mod tests {
         let painted = paint_magenta_mask(&src, &dil);
         assert_eq!(painted.get_pixel(50, 42).0, [255, 0, 255, 255]);
         assert_eq!(painted.get_pixel(10, 10).0, [40, 80, 120, 255]);
+    }
+
+    #[test]
+    fn erase_inner_composite_discards_outer_magenta_fringe() {
+        let mut mask = MaskData {
+            width: 200,
+            height: 200,
+            alpha: vec![0; 40_000],
+            inverted: false,
+        };
+        for y in 80..120 {
+            for x in 80..120 {
+                mask.alpha[y * 200 + x] = 255;
+            }
+        }
+        let paint_mask = mask.dilated(0.024);
+        let comp_mask = mask.dilated(0.010);
+        let src = RgbaImage::from_pixel(200, 200, Rgba([180, 205, 230, 255]));
+        // Simulate model output that cleanly fills interior with sky blue, EXCEPT leaves a bright
+        // magenta fringe right along the outer boundary of paint_mask.
+        let mut gen_with_fringe = src.clone();
+        for y in 0..200 {
+            let v = (y as f32 + 0.5) / 200.0;
+            for x in 0..200 {
+                let u = (x as f32 + 0.5) / 200.0;
+                let pm = paint_mask.sample(u, v);
+                if pm > 0.25 && pm < 0.75 {
+                    gen_with_fringe.put_pixel(x, y, Rgba([255, 0, 255, 255]));
+                }
+            }
+        }
+        let result = composite_through_mask(&src, &gen_with_fringe, &comp_mask);
+        for p in result.pixels() {
+            let magenta_score = (p[0] as i32 + p[2] as i32) / 2 - p[1] as i32;
+            assert!(
+                magenta_score < 20,
+                "Unexpected magenta fringe pixel leaked into final erase output: {:?}",
+                p.0
+            );
+        }
+    }
+
+    #[test]
+    fn selection_lasso_is_hires_and_antialiased() {
+        let mut mask = MaskData::new_for_image(2000, 1500);
+        assert_eq!(mask.width, 1536);
+        let mut pts = Vec::new();
+        for i in 0..24 {
+            let a = (i as f32 / 24.0) * std::f32::consts::TAU;
+            pts.push((0.5 + 0.18 * a.cos(), 0.5 + 0.18 * a.sin()));
+        }
+        pts.push(pts[0]);
+        mask.apply_selection_stroke(&pts, 0.02, true);
+        let aa_pixels = mask.alpha.iter().filter(|&&a| a > 0 && a < 255).count();
+        assert!(aa_pixels > 200, "Expected anti-aliased edge pixels, got {aa_pixels}");
     }
 }

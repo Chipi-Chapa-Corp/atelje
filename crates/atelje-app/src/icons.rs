@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use anyhow::Result;
-use gpui::{AssetSource, Pixels, Rgba, SharedString, Styled, svg};
+use gpui::{AssetSource, IntoElement, ParentElement, Pixels, Rgba, SharedString, Styled, div, svg};
 
 pub struct AteljeAssets;
 
@@ -57,6 +57,11 @@ impl AssetSource for AteljeAssets {
             "icons/reset.svg" => Some(SVG_RESET),
             "icons/glare.svg" => Some(SVG_GLARE),
             "icons/deshadow.svg" => Some(SVG_DESHADOW),
+            "icons/unstack.svg" => Some(SVG_UNSTACK),
+            "icons/gp-red.svg" => Some(SVG_GP_RED),
+            "icons/gp-yellow.svg" => Some(SVG_GP_YELLOW),
+            "icons/gp-green.svg" => Some(SVG_GP_GREEN),
+            "icons/gp-blue.svg" => Some(SVG_GP_BLUE),
             _ => None,
         };
         Ok(data.map(|s| Cow::Borrowed(s.as_bytes())))
@@ -69,6 +74,44 @@ impl AssetSource for AteljeAssets {
 
 pub fn icon(path: &'static str, size: Pixels, color: Rgba) -> gpui::Svg {
     svg().path(path).size(size).text_color(color)
+}
+
+pub fn gphotos_pinwheel_icon(size: Pixels) -> impl IntoElement {
+    div()
+        .relative()
+        .size(size)
+        .child(
+            svg()
+                .path("icons/gp-yellow.svg")
+                .size(size)
+                .absolute()
+                .inset_0()
+                .text_color(crate::theme::hex(0xFBBC04)),
+        )
+        .child(
+            svg()
+                .path("icons/gp-red.svg")
+                .size(size)
+                .absolute()
+                .inset_0()
+                .text_color(crate::theme::hex(0xEA4335)),
+        )
+        .child(
+            svg()
+                .path("icons/gp-blue.svg")
+                .size(size)
+                .absolute()
+                .inset_0()
+                .text_color(crate::theme::hex(0x4285F4)),
+        )
+        .child(
+            svg()
+                .path("icons/gp-green.svg")
+                .size(size)
+                .absolute()
+                .inset_0()
+                .text_color(crate::theme::hex(0x34A853)),
+        )
 }
 
 const SVG_PHONE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M11 18h2"/></svg>"#;
@@ -168,3 +211,13 @@ const SVG_RESET: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
 const SVG_GLARE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 20 18 4"/><path d="M4 16 12 4"/></svg>"#;
 
 const SVG_DESHADOW: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><path d="M12 4v16"/><path d="M12 12h8"/><path d="M12 8h6.8"/><path d="M12 16h6.8"/></svg>"#;
+
+const SVG_UNSTACK: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="8" height="14" rx="2"/><rect x="13" y="5" width="8" height="14" rx="2"/></svg>"#;
+
+const SVG_GP_YELLOW: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="black"><path d="M6.5 12a5.5 5.5 0 0 1 5.5-5.5V12H6.5z" transform="translate(0 0)"/><path d="M2 12a5 5 0 0 1 5-5h5v5H2z"/></svg>"#;
+
+const SVG_GP_RED: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="black"><path d="M12 2a5 5 0 0 1 5 5v5h-5V2z"/></svg>"#;
+
+const SVG_GP_BLUE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="black"><path d="M22 12a5 5 0 0 1-5 5h-5v-5h10z"/></svg>"#;
+
+const SVG_GP_GREEN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="black"><path d="M12 22a5 5 0 0 1-5-5v-5h5v10z"/></svg>"#;

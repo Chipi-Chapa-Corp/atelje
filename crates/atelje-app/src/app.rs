@@ -10,11 +10,12 @@ use atelje_core::{
     DocScanMode, EditRecipe, EraseRequest, GPhotosAlbum, GPhotosClient, GpuInfo, HotkeyMap,
     HotkeyPreset, IssueKind, M3Scheme, MaskData, PhotoDecision, PhotoItem, PhotoStack, SourceKind,
     SubfolderEntry, ThemeMode, VramProfile, WindowControlsMode, ai_cache_path, analyze_thumbnail,
-    apply_cull_to_trash, build_stacks, detect_adb_devices, erase_masked_object, extract_seed_rgb,
-    inspect_thumbnail, load_album_cache, make_frosted_base, render_edited,
-    render_gemini_shimmer_bgra, rgba_to_bgra, run_flux2_ai_edit, sample_average_color,
-    save_album_cache, save_album_state, save_jpeg_preserving_metadata, scan_folder,
-    scan_subfolders, segment_at_point, shutdown_ai_server, sync_adb_album,
+    apply_cull_to_trash, apply_unstacked_splits, build_stacks, detect_adb_devices,
+    erase_masked_object, extract_seed_rgb, inspect_thumbnail, load_album_cache, make_frosted_base,
+    mark_photos_unstacked, render_edited, render_gemini_shimmer_bgra, render_live_stroke_bgra,
+    rgba_to_bgra, run_flux2_ai_edit, sample_average_color, save_album_cache, save_album_state,
+    save_jpeg_preserving_metadata, scan_folder, scan_subfolders, segment_at_point,
+    shutdown_ai_server, sync_adb_album,
 };
 use gpui::{
     Context, FocusHandle, Focusable, KeyDownEvent, KeyUpEvent, RenderImage, ScrollDelta,
@@ -223,13 +224,6 @@ pub struct Toast {
     pub created_at: Instant,
 }
 
-#[derive(Debug, Clone)]
-pub enum UndoAction {
-    Decision { photo_idx: usize, prev: PhotoDecision },
-    Decisions(Vec<(usize, PhotoDecision)>),
-    Recipe { photo_idx: usize, prev: Box<EditRecipe> },
-}
-
 pub enum BgEvent {
     StreamStacksUpdated {
         folder: PathBuf,
@@ -266,6 +260,7 @@ pub enum BgEvent {
     GPhotosCoversReady(Vec<(String, Arc<RenderImage>)>),
     GPhotosFailed(String),
     StackThumbsReady(Vec<(usize, Arc<RenderImage>)>),
+    SquareThumbsReady(Vec<(usize, Arc<RenderImage>)>),
     FullPhotoReady {
         photo_idx: usize,
         rgba: Arc<RgbaImage>,
@@ -395,6 +390,9 @@ pub struct AteljeApp {
     pub selection_mode: SelectionMode,
     pub selection_dragging: bool,
     pub selection_stroke: Vec<(f32, f32)>,
+    pub selection_stroke_overlay: Option<Arc<RenderImage>>,
+    pub de_square_thumbs: HashMap<usize, Arc<RenderImage>>,
+    pending_de_square: HashSet<usize>,
     pub show_mask_overlay: bool,
     pub color_pick_cursor: Option<(f32, f32)>,
     pub darkroom_zoom: f32,
@@ -435,8 +433,10 @@ pub struct AteljeApp {
     pub settings_open: bool,
     pub adb_devices: Vec<AdbDevice>,
 
-    pub undo_stack: Vec<UndoAction>,
-    pub redo_stack: Vec<UndoAction>,
+    pub photo_undo: HashMap<usize, Vec<EditRecipe>>,
+    pub photo_redo: HashMap<usize, Vec<EditRecipe>>,
+    pub cull_undo: HashMap<usize, Vec<Vec<(usize, PhotoDecision)>>>,
+    pub cull_redo: HashMap<usize, Vec<Vec<(usize, PhotoDecision)>>>,
     pub toast: Option<Toast>,
     pub focus_handle: FocusHandle,
 
@@ -563,6 +563,9 @@ impl AteljeApp {
             selection_mode: SelectionMode::Add,
             selection_dragging: false,
             selection_stroke: Vec::new(),
+            selection_stroke_overlay: None,
+            de_square_thumbs: HashMap::new(),
+            pending_de_square: HashSet::new(),
             show_mask_overlay: true,
             color_pick_cursor: None,
             darkroom_zoom: 1.0,
@@ -600,8 +603,10 @@ impl AteljeApp {
             source_menu_open: false,
             settings_open: false,
             adb_devices: Vec::new(),
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
+            photo_undo: HashMap::new(),
+            photo_redo: HashMap::new(),
+            cull_undo: HashMap::new(),
+            cull_redo: HashMap::new(),
             toast: None,
             focus_handle,
             tx,
@@ -1013,6 +1018,12 @@ impl AteljeApp {
                     self.thumbs.clear();
                     self.thumbs_order.clear();
                     self.pending_thumb_decodes.clear();
+                    self.de_square_thumbs.clear();
+                    self.pending_de_square.clear();
+                    self.photo_undo.clear();
+                    self.photo_redo.clear();
+                    self.cull_undo.clear();
+                    self.cull_redo.clear();
                     for (idx, img) in thumbs {
                         self.insert_thumb_bounded(idx, img);
                     }
@@ -1128,6 +1139,12 @@ impl AteljeApp {
                         self.insert_thumb_bounded(idx, img);
                     }
                 }
+                BgEvent::SquareThumbsReady(items) => {
+                    for (idx, img) in items {
+                        self.pending_de_square.remove(&idx);
+                        self.de_square_thumbs.insert(idx, img);
+                    }
+                }
                 BgEvent::FullPhotoReady {
                     photo_idx,
                     rgba,
@@ -1146,6 +1163,16 @@ impl AteljeApp {
                         self.full_cache_order.push_back(photo_idx);
                     }
                     self.full_cache.insert(photo_idx, rgba.clone());
+                    if let Some(photo) = self.photos.get_mut(photo_idx)
+                        && photo.issues.is_empty()
+                    {
+                        let rgb_thumb = image::DynamicImage::ImageRgba8((*rgba).clone())
+                            .thumbnail(260, 260)
+                            .to_rgb8();
+                        let an = analyze_thumbnail(&rgb_thumb);
+                        photo.sharpness = an.sharpness;
+                        photo.issues = inspect_thumbnail(&rgb_thumb, an.sharpness);
+                    }
                     if self.darkroom_photo_idx == Some(photo_idx) {
                         self.darkroom_fast_src = Some(make_fast_preview_src(&rgba));
                         self.darkroom_original = Some(preview_bgra.clone());
@@ -1531,6 +1558,38 @@ impl AteljeApp {
         }
     }
 
+    pub fn ensure_de_square_thumbs(&mut self, indices: &[usize]) {
+        let missing: Vec<(usize, PathBuf)> = indices
+            .iter()
+            .copied()
+            .filter(|i| !self.de_square_thumbs.contains_key(i) && !self.pending_de_square.contains(i))
+            .filter_map(|i| self.photos.get(i).map(|p| (i, p.path.clone())))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        for &(i, _) in &missing {
+            self.pending_de_square.insert(i);
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            use rayon::prelude::*;
+            let loaded: Vec<(usize, Arc<RenderImage>)> = missing
+                .par_iter()
+                .filter_map(|(idx, path)| {
+                    let img = image::open(path).ok()?;
+                    let sq = img
+                        .resize_to_fill(188, 188, image::imageops::FilterType::Triangle)
+                        .to_rgba8();
+                    Some((*idx, rgba_image_to_render_image(sq)))
+                })
+                .collect();
+            if !loaded.is_empty() {
+                let _ = tx.send(BgEvent::SquareThumbsReady(loaded));
+            }
+        });
+    }
+
     pub fn overlay_keep_winner_only(&mut self, cx: &mut Context<Self>) {
         let Some(winner) = self.cull_overlay.as_ref().map(|o| o.champ) else {
             return;
@@ -1551,10 +1610,7 @@ impl AteljeApp {
                 }
             }
         }
-        if !changes.is_empty() {
-            self.undo_stack.push(UndoAction::Decisions(changes));
-            self.redo_stack.clear();
-        }
+        self.push_cull_undo(self.active_stack_idx, changes);
         if let Some(folder) = &self.current_folder {
             let _ = save_album_state(folder, &self.photos);
         }
@@ -1584,15 +1640,111 @@ impl AteljeApp {
                 }
             }
         }
-        if !changes.is_empty() {
-            self.undo_stack.push(UndoAction::Decisions(changes));
-            self.redo_stack.clear();
-        }
+        self.push_cull_undo(self.active_stack_idx, changes);
         if let Some(folder) = &self.current_folder {
             let _ = save_album_state(folder, &self.photos);
         }
         self.open_darkroom_with_return(winner, ViewMode::Gallery, cx);
         self.set_toast(format!("Kept winner, dropped {dropped} duplicates"), cx);
+    }
+
+    /// Splits a burst into separate standalone photos (either all active frames or only Kept frames).
+    pub fn unstack_current_burst(&mut self, keep_only_marked: bool, cx: &mut Context<Self>) {
+        let s_idx = self.active_stack_idx;
+        let active = self.active_stack_photos(s_idx);
+        if active.len() <= 1 {
+            return;
+        }
+        let kept: Vec<usize> = active
+            .iter()
+            .copied()
+            .filter(|&id| self.photos[id].decision == PhotoDecision::Kept)
+            .collect();
+        let to_keep = if keep_only_marked && kept.len() >= 2 {
+            kept
+        } else {
+            active.clone()
+        };
+        let mut changes = Vec::new();
+        for &pid in &active {
+            let target = if to_keep.contains(&pid) {
+                PhotoDecision::Kept
+            } else {
+                PhotoDecision::Dropped
+            };
+            if let Some(p) = self.photos.get_mut(pid)
+                && p.decision != target
+            {
+                let prev = p.decision;
+                p.decision = target;
+                changes.push((pid, prev));
+            }
+        }
+        self.push_cull_undo(s_idx, changes);
+
+        if let Some(folder) = &self.current_folder {
+            let _ = mark_photos_unstacked(folder, &self.photos, &to_keep);
+            let _ = save_album_state(folder, &self.photos);
+        }
+
+        if s_idx < self.stacks.len() {
+            let kept_count = to_keep.len();
+            let mut replacement: Vec<PhotoStack> = to_keep
+                .iter()
+                .map(|&pid| PhotoStack {
+                    id: 0,
+                    photo_indices: vec![pid],
+                    best_idx: pid,
+                })
+                .collect();
+            let tail = self.stacks.split_off(s_idx + 1);
+            self.stacks.pop();
+            self.stacks.append(&mut replacement);
+            self.stacks.extend(tail);
+            for (new_id, st) in self.stacks.iter_mut().enumerate() {
+                st.id = new_id;
+                for &pid in &st.photo_indices {
+                    if let Some(ph) = self.photos.get_mut(pid) {
+                        ph.stack_id = new_id;
+                    }
+                }
+            }
+            self.skim_frame.clear();
+            self.cull_undo.clear();
+            self.cull_redo.clear();
+            self.view = ViewMode::Gallery;
+            self.set_toast(format!("Kept {kept_count} separate photos"), cx);
+            cx.notify();
+        }
+    }
+
+    pub fn overlay_keep_both(&mut self, cx: &mut Context<Self>) {
+        let Some(ov) = self.cull_overlay.as_mut() else {
+            return;
+        };
+        let a = ov.champ;
+        let Some(b) = ov.challenger else {
+            return;
+        };
+        if let Some(p) = self.photos.get_mut(a) {
+            p.decision = PhotoDecision::Kept;
+        }
+        if let Some(p) = self.photos.get_mut(b) {
+            p.decision = PhotoDecision::Kept;
+        }
+        if let Some(folder) = &self.current_folder {
+            let _ = mark_photos_unstacked(folder, &self.photos, &[a, b]);
+            let _ = save_album_state(folder, &self.photos);
+        }
+        if ov.queue.is_empty() {
+            self.unstack_current_burst(true, cx);
+        } else {
+            ov.challenger = ov.queue.pop_front();
+            ov.show_challenger = false;
+            self.ensure_cull_slots_hires();
+            self.set_toast("Marked both to keep", cx);
+            cx.notify();
+        }
     }
 
     pub fn select_cull_filmstrip_photo(&mut self, photo_idx: usize, cx: &mut Context<Self>) {
@@ -1720,10 +1872,7 @@ impl AteljeApp {
                 }
             }
         }
-        if !changes.is_empty() {
-            self.undo_stack.push(UndoAction::Decisions(changes));
-            self.redo_stack.clear();
-        }
+        self.push_cull_undo(self.active_stack_idx, changes);
         if let Some(folder) = &self.current_folder {
             let _ = save_album_state(folder, &self.photos);
         }
@@ -2160,8 +2309,12 @@ impl AteljeApp {
         } else {
             photo.decision = decision;
         }
-        self.undo_stack.push(UndoAction::Decision { photo_idx, prev });
-        self.redo_stack.clear();
+        let stack_idx = self
+            .stacks
+            .iter()
+            .position(|s| s.photo_indices.contains(&photo_idx))
+            .unwrap_or(self.active_stack_idx);
+        self.push_cull_undo(stack_idx, vec![(photo_idx, prev)]);
         if let Some(folder) = &self.current_folder {
             let _ = save_album_state(folder, &self.photos);
         }
@@ -2318,8 +2471,12 @@ impl AteljeApp {
             .collect();
         self.skim_frame.clear();
         self.hovered_stack = None;
-        self.undo_stack.clear();
-        self.redo_stack.clear();
+        self.de_square_thumbs.clear();
+        self.pending_de_square.clear();
+        self.photo_undo.clear();
+        self.photo_redo.clear();
+        self.cull_undo.clear();
+        self.cull_redo.clear();
 
         self.active_stack_idx = stack_old_to_new
             .get(self.active_stack_idx)
@@ -2344,133 +2501,146 @@ impl AteljeApp {
         }
     }
 
-    pub fn undo(&mut self, cx: &mut Context<Self>) {
-        let Some(action) = self.undo_stack.pop() else {
+    fn push_cull_undo(&mut self, stack_idx: usize, changes: Vec<(usize, PhotoDecision)>) {
+        if changes.is_empty() {
             return;
-        };
-        let mut restored_photo: Option<usize> = None;
-        match action {
-            UndoAction::Decision { photo_idx, prev } => {
-                if let Some(p) = self.photos.get_mut(photo_idx) {
-                    let cur = p.decision;
-                    p.decision = prev;
-                    self.redo_stack
-                        .push(UndoAction::Decision { photo_idx, prev: cur });
-                    restored_photo = Some(photo_idx);
+        }
+        self.cull_undo.entry(stack_idx).or_default().push(changes);
+        self.cull_redo.remove(&stack_idx);
+    }
+
+    pub fn can_undo_current(&self) -> bool {
+        match self.view {
+            ViewMode::Darkroom => self
+                .darkroom_photo_idx
+                .is_some_and(|i| self.photo_undo.get(&i).is_some_and(|v| !v.is_empty())),
+            ViewMode::Cull => {
+                if self.cull_mode == CullMode::Overlay
+                    && self
+                        .cull_overlay
+                        .as_ref()
+                        .is_some_and(|o| !o.history.is_empty())
+                {
+                    return true;
                 }
-                if let Some(folder) = &self.current_folder {
-                    let _ = save_album_state(folder, &self.photos);
+                self.cull_undo
+                    .get(&self.active_stack_idx)
+                    .is_some_and(|v| !v.is_empty())
+            }
+            ViewMode::Gallery => false,
+        }
+    }
+
+    pub fn can_redo_current(&self) -> bool {
+        match self.view {
+            ViewMode::Darkroom => self
+                .darkroom_photo_idx
+                .is_some_and(|i| self.photo_redo.get(&i).is_some_and(|v| !v.is_empty())),
+            ViewMode::Cull => self
+                .cull_redo
+                .get(&self.active_stack_idx)
+                .is_some_and(|v| !v.is_empty()),
+            ViewMode::Gallery => false,
+        }
+    }
+
+    pub fn undo(&mut self, cx: &mut Context<Self>) {
+        match self.view {
+            ViewMode::Darkroom => {
+                let Some(photo_idx) = self.darkroom_photo_idx else {
+                    return;
+                };
+                if let Some(prev) = self.photo_undo.get_mut(&photo_idx).and_then(Vec::pop) {
+                    if let Some(p) = self.photos.get_mut(photo_idx) {
+                        let cur = p.recipe.clone();
+                        p.recipe = prev;
+                        self.photo_redo.entry(photo_idx).or_default().push(cur);
+                    }
+                    self.rebuild_mask_silhouette();
+                    self.schedule_darkroom_render(cx);
+                    if let Some(folder) = &self.current_folder {
+                        let _ = save_album_state(folder, &self.photos);
+                    }
+                    cx.notify();
                 }
             }
-            UndoAction::Decisions(items) => {
+            ViewMode::Cull => {
+                let s_idx = self.active_stack_idx;
+                let Some(items) = self.cull_undo.get_mut(&s_idx).and_then(Vec::pop) else {
+                    return;
+                };
                 let mut redo_items = Vec::with_capacity(items.len());
                 for (photo_idx, prev) in items {
                     if let Some(p) = self.photos.get_mut(photo_idx) {
                         let cur = p.decision;
                         p.decision = prev;
                         redo_items.push((photo_idx, cur));
-                        restored_photo.get_or_insert(photo_idx);
                     }
                 }
                 if !redo_items.is_empty() {
-                    self.redo_stack.push(UndoAction::Decisions(redo_items));
+                    self.cull_redo.entry(s_idx).or_default().push(redo_items);
                 }
                 if let Some(folder) = &self.current_folder {
                     let _ = save_album_state(folder, &self.photos);
                 }
-            }
-            UndoAction::Recipe { photo_idx, prev } => {
-                if let Some(p) = self.photos.get_mut(photo_idx) {
-                    let cur = p.recipe.clone();
-                    p.recipe = *prev;
-                    self.redo_stack
-                        .push(UndoAction::Recipe { photo_idx, prev: Box::new(cur) });
-                }
-                self.rebuild_mask_silhouette();
-                self.schedule_darkroom_render(cx);
-                if let Some(folder) = &self.current_folder {
-                    let _ = save_album_state(folder, &self.photos);
-                }
-            }
-        }
-        if let Some(pid) = restored_photo
-            && let Some(s_idx) = self.stacks.iter().position(|s| s.photo_indices.contains(&pid))
-        {
-            if self.view == ViewMode::Darkroom && self.is_active_burst(s_idx) {
-                self.open_cull_at_stack(s_idx, cx);
-                return;
-            }
-            if self.view == ViewMode::Cull && s_idx == self.active_stack_idx {
                 self.sync_cull_after_decision(cx);
-                return;
             }
+            ViewMode::Gallery => {}
         }
-        cx.notify();
     }
 
     pub fn redo(&mut self, cx: &mut Context<Self>) {
-        let Some(action) = self.redo_stack.pop() else {
-            return;
-        };
-        let mut affected_decision = false;
-        match action {
-            UndoAction::Decision { photo_idx, prev } => {
-                if let Some(p) = self.photos.get_mut(photo_idx) {
-                    let cur = p.decision;
-                    p.decision = prev;
-                    self.undo_stack
-                        .push(UndoAction::Decision { photo_idx, prev: cur });
-                    affected_decision = true;
-                }
-                if let Some(folder) = &self.current_folder {
-                    let _ = save_album_state(folder, &self.photos);
+        match self.view {
+            ViewMode::Darkroom => {
+                let Some(photo_idx) = self.darkroom_photo_idx else {
+                    return;
+                };
+                if let Some(next) = self.photo_redo.get_mut(&photo_idx).and_then(Vec::pop) {
+                    if let Some(p) = self.photos.get_mut(photo_idx) {
+                        let cur = p.recipe.clone();
+                        p.recipe = next;
+                        self.photo_undo.entry(photo_idx).or_default().push(cur);
+                    }
+                    self.rebuild_mask_silhouette();
+                    self.schedule_darkroom_render(cx);
+                    if let Some(folder) = &self.current_folder {
+                        let _ = save_album_state(folder, &self.photos);
+                    }
+                    cx.notify();
                 }
             }
-            UndoAction::Decisions(items) => {
+            ViewMode::Cull => {
+                let s_idx = self.active_stack_idx;
+                let Some(items) = self.cull_redo.get_mut(&s_idx).and_then(Vec::pop) else {
+                    return;
+                };
                 let mut undo_items = Vec::with_capacity(items.len());
                 for (photo_idx, prev) in items {
                     if let Some(p) = self.photos.get_mut(photo_idx) {
                         let cur = p.decision;
                         p.decision = prev;
                         undo_items.push((photo_idx, cur));
-                        affected_decision = true;
                     }
                 }
                 if !undo_items.is_empty() {
-                    self.undo_stack.push(UndoAction::Decisions(undo_items));
+                    self.cull_undo.entry(s_idx).or_default().push(undo_items);
                 }
                 if let Some(folder) = &self.current_folder {
                     let _ = save_album_state(folder, &self.photos);
                 }
+                self.sync_cull_after_decision(cx);
             }
-            UndoAction::Recipe { photo_idx, prev } => {
-                if let Some(p) = self.photos.get_mut(photo_idx) {
-                    let cur = p.recipe.clone();
-                    p.recipe = *prev;
-                    self.undo_stack
-                        .push(UndoAction::Recipe { photo_idx, prev: Box::new(cur) });
-                }
-                self.rebuild_mask_silhouette();
-                self.schedule_darkroom_render(cx);
-                if let Some(folder) = &self.current_folder {
-                    let _ = save_album_state(folder, &self.photos);
-                }
-            }
+            ViewMode::Gallery => {}
         }
-        if affected_decision && self.view == ViewMode::Cull {
-            self.sync_cull_after_decision(cx);
-            return;
-        }
-        cx.notify();
     }
 
     fn push_recipe_undo(&mut self, photo_idx: usize) {
         if let Some(p) = self.photos.get(photo_idx) {
-            self.undo_stack.push(UndoAction::Recipe {
-                photo_idx,
-                prev: Box::new(p.recipe.clone()),
-            });
-            self.redo_stack.clear();
+            self.photo_undo
+                .entry(photo_idx)
+                .or_default()
+                .push(p.recipe.clone());
+            self.photo_redo.remove(&photo_idx);
         }
     }
 
@@ -2748,6 +2918,13 @@ impl AteljeApp {
             IssueKind::Denoise { .. } => r.tone.denoise > 5.0,
             IssueKind::DocumentScan => r.crop_doc.doc_scan != DocScanMode::Off,
             IssueKind::SoftFocus => r.tone.detail > 5.0,
+            IssueKind::Glare => r.active_ai_layers().iter().any(|l| l.kind == AiEditKind::DeGlare),
+            IssueKind::HarshShadows => {
+                r.active_ai_layers().iter().any(|l| l.kind == AiEditKind::DeShadow)
+            }
+            IssueKind::Underexposed => {
+                r.active_ai_layers().iter().any(|l| l.kind == AiEditKind::AiLight)
+            }
         }
     }
 
@@ -2758,6 +2935,21 @@ impl AteljeApp {
         let Some(issue) = self.photos[photo_idx].issues.get(issue_idx).cloned() else {
             return;
         };
+        match issue.kind {
+            IssueKind::Glare => {
+                self.toggle_ai_studio_tool(AiEditKind::DeGlare, cx);
+                return;
+            }
+            IssueKind::HarshShadows => {
+                self.toggle_ai_studio_tool(AiEditKind::DeShadow, cx);
+                return;
+            }
+            IssueKind::Underexposed => {
+                self.toggle_ai_studio_tool(AiEditKind::AiLight, cx);
+                return;
+            }
+            _ => {}
+        }
         let already = self.is_issue_applied(photo_idx, issue_idx);
         self.push_recipe_undo(photo_idx);
         let recipe = &mut self.photos[photo_idx].recipe;
@@ -2787,6 +2979,7 @@ impl AteljeApp {
             IssueKind::SoftFocus => {
                 recipe.tone.detail = if already { 0.0 } else { 32.0 };
             }
+            IssueKind::Glare | IssueKind::HarshShadows | IssueKind::Underexposed => {}
         }
         if let Some(folder) = &self.current_folder {
             let _ = save_album_state(folder, &self.photos);
@@ -2798,8 +2991,20 @@ impl AteljeApp {
         let Some(photo) = self.photos.get(photo_idx) else {
             return false;
         };
-        if !photo.issues.is_empty() {
-            (0..photo.issues.len()).all(|i| self.is_issue_applied(photo_idx, i))
+        let det_indices: Vec<usize> = photo
+            .issues
+            .iter()
+            .enumerate()
+            .filter(|(_, iss)| {
+                !matches!(
+                    iss.kind,
+                    IssueKind::Glare | IssueKind::HarshShadows | IssueKind::Underexposed
+                )
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if !det_indices.is_empty() {
+            det_indices.into_iter().all(|i| self.is_issue_applied(photo_idx, i))
         } else {
             let t = &photo.recipe.tone;
             t.shadows >= 10.0 && t.highlights <= -8.0 && t.vibrance >= 6.0
@@ -2814,11 +3019,21 @@ impl AteljeApp {
             return;
         };
         let already = self.is_auto_fix_applied(photo_idx);
-        let issues = self.photos[photo_idx].issues.clone();
+        let det_issues: Vec<_> = self.photos[photo_idx]
+            .issues
+            .iter()
+            .filter(|iss| {
+                !matches!(
+                    iss.kind,
+                    IssueKind::Glare | IssueKind::HarshShadows | IssueKind::Underexposed
+                )
+            })
+            .cloned()
+            .collect();
         self.push_recipe_undo(photo_idx);
         let recipe = &mut self.photos[photo_idx].recipe;
-        if !issues.is_empty() {
-            for issue in &issues {
+        if !det_issues.is_empty() {
+            for issue in &det_issues {
                 match issue.kind {
                     IssueKind::Straighten { angle_deg } => {
                         recipe.crop_doc.rotation_deg = if already { 0.0 } else { angle_deg };
@@ -2845,6 +3060,7 @@ impl AteljeApp {
                     IssueKind::SoftFocus => {
                         recipe.tone.detail = if already { 0.0 } else { 28.0 };
                     }
+                    IssueKind::Glare | IssueKind::HarshShadows | IssueKind::Underexposed => {}
                 }
             }
         } else if already {
@@ -2864,16 +3080,41 @@ impl AteljeApp {
         self.schedule_darkroom_render(cx);
     }
 
-    pub fn begin_selection_stroke(&mut self, u: f32, v: f32, cx: &mut Context<Self>) {
+    fn rebuild_live_stroke_overlay(&mut self) {
+        if !self.selection_dragging || self.selection_stroke.is_empty() {
+            self.selection_stroke_overlay = None;
+            return;
+        }
+        let (_, _, dw, dh) = self.darkroom_stage_rect;
+        let max_side = 960.0f32;
+        let scale = (max_side / dw.max(dh).max(1.0)).min(1.0);
+        let w = (dw * scale).round().clamp(128.0, max_side) as u32;
+        let h = (dh * scale).round().clamp(128.0, max_side) as u32;
+        let bgra = render_live_stroke_bgra(
+            w,
+            h,
+            &self.selection_stroke,
+            self.selection_mode == SelectionMode::Add,
+        );
+        self.selection_stroke_overlay = Some(bgra_image_to_render_image(bgra));
+    }
+
+    pub fn begin_selection_stroke(&mut self, u: f32, v: f32, add: bool, cx: &mut Context<Self>) {
         if self.is_ai_busy() {
             return;
         }
         if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
             return;
         }
+        self.selection_mode = if add {
+            SelectionMode::Add
+        } else {
+            SelectionMode::Subtract
+        };
         self.selection_dragging = true;
         self.selection_stroke.clear();
         self.selection_stroke.push((u, v));
+        self.rebuild_live_stroke_overlay();
         cx.notify();
     }
 
@@ -2885,11 +3126,12 @@ impl AteljeApp {
         let v = v.clamp(0.0, 1.0);
         if let Some(&(lu, lv)) = self.selection_stroke.last() {
             let dist = ((u - lu).powi(2) + (v - lv).powi(2)).sqrt();
-            if dist < 0.004 {
+            if dist < 0.0025 {
                 return;
             }
         }
         self.selection_stroke.push((u, v));
+        self.rebuild_live_stroke_overlay();
         cx.notify();
     }
 
@@ -2898,6 +3140,7 @@ impl AteljeApp {
             return;
         }
         self.selection_dragging = false;
+        self.selection_stroke_overlay = None;
         let stroke = std::mem::take(&mut self.selection_stroke);
         if stroke.is_empty() {
             cx.notify();
@@ -3028,6 +3271,7 @@ impl AteljeApp {
             self.photos[photo_idx].recipe.active_mask = None;
         }
         self.mask_silhouette = None;
+        self.selection_stroke_overlay = None;
         self.mask_tool_active = false;
         self.selection_mode = SelectionMode::Add;
         self.selection_dragging = false;
@@ -3764,6 +4008,9 @@ impl AteljeApp {
                 }
                 if self.cull_mode == CullMode::Overlay {
                     if key == "space" {
+                        if event.is_held {
+                            return;
+                        }
                         if let Some(ov) = self.cull_overlay.as_mut()
                             && !ov.show_challenger
                             && ov.challenger.is_some()
@@ -3771,11 +4018,20 @@ impl AteljeApp {
                             ov.show_challenger = true;
                             cx.notify();
                         }
+                    } else if key == "enter" {
+                        if let Some(ov) = &self.cull_overlay {
+                            if ov.is_done() {
+                                self.overlay_drop_losers(cx);
+                            } else {
+                                let pick_b = ov.show_challenger;
+                                self.overlay_pick(pick_b, cx);
+                            }
+                        }
                     } else if key == "1" || key == "left" || key == hk.prev_frame {
                         self.overlay_pick(false, cx);
                     } else if key == "2" || key == "right" || key == hk.next_frame {
                         self.overlay_pick(true, cx);
-                    } else if key == hk.edit || key == "enter" {
+                    } else if key == hk.edit {
                         if let Some(ov) = &self.cull_overlay {
                             self.open_darkroom(ov.visible_photo(), cx);
                         }
@@ -3841,6 +4097,9 @@ impl AteljeApp {
             }
             ViewMode::Darkroom => {
                 if key == "space" {
+                    if event.is_held {
+                        return;
+                    }
                     if !self.darkroom_hold_original {
                         self.darkroom_hold_original = true;
                         cx.notify();
@@ -3983,7 +4242,12 @@ fn analyze_and_stack(mut photos: Vec<PhotoItem>, similarity_threshold: f32) -> A
     }
 
     let t_stack = Instant::now();
-    let stacks = build_stacks(&mut photos, &descriptors, similarity_threshold);
+    let raw_stacks = build_stacks(&mut photos, &descriptors, similarity_threshold);
+    let stacks = if let Some(dir) = photos.first().and_then(|p| p.path.parent()).map(Path::to_path_buf) {
+        apply_unstacked_splits(&dir, &mut photos, raw_stacks)
+    } else {
+        raw_stacks
+    };
     let stack_ms = t_stack.elapsed().as_millis();
 
     // Only decode the first 48 cover RenderImages eagerly; remaining covers decode lazily as scrolled into view
@@ -4146,7 +4410,8 @@ fn spawn_gphotos_load(
                 }
             }
             let t_stack = Instant::now();
-            let stacks = build_stacks(&mut photos, &descriptors, similarity_threshold);
+            let raw_stacks = build_stacks(&mut photos, &descriptors, similarity_threshold);
+            let stacks = apply_unstacked_splits(&album_dir, &mut photos, raw_stacks);
             let stack_ms = t_stack.elapsed().as_millis();
 
             // Decode only initial visible ~40 covers so first frame appears in <50ms
@@ -4319,11 +4584,9 @@ fn spawn_gphotos_load(
         // Incrementally cluster the downloaded chronological prefix so duplicates are grouped live!
         if end < photos.len() {
             let mut prefix_photos = photos[..end].to_vec();
-            let prefix_stacks = build_stacks(
-                &mut prefix_photos,
-                &descriptors[..end],
-                similarity_threshold,
-            );
+            let raw_prefix =
+                build_stacks(&mut prefix_photos, &descriptors[..end], similarity_threshold);
+            let prefix_stacks = apply_unstacked_splits(&album_dir, &mut prefix_photos, raw_prefix);
             let _ = tx.send(BgEvent::StreamStacksUpdated {
                 folder: album_dir.clone(),
                 display_name: album.title.clone(),
@@ -4339,7 +4602,8 @@ fn spawn_gphotos_load(
     }
 
     let t_stack = Instant::now();
-    let stacks = build_stacks(&mut photos, &descriptors, similarity_threshold);
+    let raw_stacks = build_stacks(&mut photos, &descriptors, similarity_threshold);
+    let stacks = apply_unstacked_splits(&album_dir, &mut photos, raw_stacks);
     let stack_ms = t_stack.elapsed().as_millis();
 
     // Persist manifest + analysis cache so future opens take <100 ms!

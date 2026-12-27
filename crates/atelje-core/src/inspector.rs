@@ -10,6 +10,9 @@ pub enum IssueKind {
     Denoise { strength: f32 },
     DocumentScan,
     SoftFocus,
+    Glare,
+    HarshShadows,
+    Underexposed,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -91,19 +94,26 @@ pub fn inspect_thumbnail(img: &RgbImage, sharpness: f32) -> Vec<PhotoIssue> {
         });
     }
 
-    // 3. Atmospheric haze (elevated dark channel + compressed low contrast in daytime)
-    if mean_luma > 0.34 && mean_dark > 0.28 && luma_std < 0.18 && paper_ratio < 0.45 {
-        let strength = ((mean_dark - 0.22) * 140.0).clamp(15.0, 48.0).round();
+    // 3. Atmospheric haze or window glare wash (elevated dark channel + compressed midtones)
+    if mean_luma > 0.34 && mean_dark > 0.25 && luma_std < 0.20 && paper_ratio < 0.45 {
+        let strength = ((mean_dark - 0.20) * 140.0).clamp(15.0, 48.0).round();
         issues.push(PhotoIssue {
             kind: IssueKind::Dehaze { strength },
             label: "Dehaze".into(),
             detail: format!("+{}", strength as i32),
         });
+        if overexp_ratio > 0.04 {
+            issues.push(PhotoIssue {
+                kind: IssueKind::Glare,
+                label: "Glare".into(),
+                detail: "AI".into(),
+            });
+        }
     }
 
-    // 4. Highlight recovery (only when significant bright clipping > 8%)
-    if overexp_ratio > 0.085 && paper_ratio < 0.45 {
-        let strength = (overexp_ratio * 220.0).clamp(18.0, 55.0).round();
+    // 4. Highlight recovery (bright clipped sky / specular glare > 6%)
+    if overexp_ratio > 0.06 && paper_ratio < 0.45 {
+        let strength = (overexp_ratio * 220.0).clamp(16.0, 55.0).round();
         issues.push(PhotoIssue {
             kind: IssueKind::RecoverHighlights { strength },
             label: "Recover sky".into(),
@@ -111,21 +121,34 @@ pub fn inspect_thumbnail(img: &RgbImage, sharpness: f32) -> Vec<PhotoIssue> {
         });
     }
 
-    // 5. Shadow lift (backlit / crushed mid-shadows, NOT clean moody night photos)
-    if shadow_ratio > 0.24 && mean_luma > 0.22 && mean_luma < 0.52 {
-        let strength = ((shadow_ratio - 0.18) * 120.0).clamp(14.0, 40.0).round();
+    // 5. Shadow lift / harsh cast shadows / underexposure
+    if mean_luma < 0.24 && shadow_ratio > 0.36 {
+        issues.push(PhotoIssue {
+            kind: IssueKind::Underexposed,
+            label: "Low light".into(),
+            detail: "AI".into(),
+        });
+    } else if shadow_ratio > 0.20 && (0.22..0.58).contains(&mean_luma) {
+        let strength = ((shadow_ratio - 0.14) * 125.0).clamp(14.0, 42.0).round();
         issues.push(PhotoIssue {
             kind: IssueKind::LiftShadows { strength },
             label: "Lift shadows".into(),
             detail: format!("+{}", strength as i32),
         });
+        if luma_std > 0.27 && overexp_ratio > 0.03 {
+            issues.push(PhotoIssue {
+                kind: IssueKind::HarshShadows,
+                label: "Harsh shadow".into(),
+                detail: "AI".into(),
+            });
+        }
     }
 
-    // 6. Flat-patch High-ISO noise estimator (only on dark scenes where noise actually lives)
-    if mean_luma < 0.32 {
+    // 6. Flat-patch High-ISO noise estimator
+    if mean_luma < 0.38 {
         let flat_noise = estimate_flat_patch_noise(&lumas, w as usize, h as usize);
-        if flat_noise > 0.014 {
-            let strength = ((flat_noise - 0.01) * 1800.0).clamp(16.0, 50.0).round();
+        if flat_noise > 0.012 {
+            let strength = ((flat_noise - 0.009) * 1800.0).clamp(16.0, 50.0).round();
             issues.push(PhotoIssue {
                 kind: IssueKind::Denoise { strength },
                 label: "Denoise".into(),
@@ -135,15 +158,15 @@ pub fn inspect_thumbnail(img: &RgbImage, sharpness: f32) -> Vec<PhotoIssue> {
     }
 
     // 7. Soft focus / motion blur warning
-    if sharpness < 0.20 {
+    if sharpness < 0.24 {
         issues.push(PhotoIssue {
             kind: IssueKind::SoftFocus,
-            label: "Sharpen".into(),
+            label: "Soft focus".into(),
             detail: "+28".into(),
         });
     }
 
-    issues.truncate(3);
+    issues.truncate(4);
     issues
 }
 

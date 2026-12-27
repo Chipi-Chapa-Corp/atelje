@@ -82,6 +82,8 @@ pub struct PersistedPhotoState {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AlbumSidecar {
     pub photos: HashMap<String, PersistedPhotoState>,
+    #[serde(default)]
+    pub unstacked_keys: std::collections::HashSet<String>,
 }
 
 impl AlbumSidecar {
@@ -280,7 +282,11 @@ pub fn scan_folder(folder: &Path) -> Result<Vec<PhotoItem>> {
 }
 
 pub fn save_album_state(folder: &Path, photos: &[PhotoItem]) -> Result<()> {
-    let mut sidecar = AlbumSidecar::default();
+    let existing = AlbumSidecar::load(folder);
+    let mut sidecar = AlbumSidecar {
+        photos: HashMap::new(),
+        unstacked_keys: existing.unstacked_keys,
+    };
     for photo in photos {
         if photo.decision != PhotoDecision::Undecided || photo.has_edits() {
             let rel_key = photo
@@ -299,6 +305,95 @@ pub fn save_album_state(folder: &Path, photos: &[PhotoItem]) -> Result<()> {
         }
     }
     sidecar.save(folder)
+}
+
+pub fn mark_photos_unstacked(folder: &Path, photos: &[PhotoItem], indices: &[usize]) -> Result<()> {
+    let mut sidecar = AlbumSidecar::load(folder);
+    for &idx in indices {
+        if let Some(photo) = photos.get(idx) {
+            let rel_key = photo
+                .path
+                .strip_prefix(folder)
+                .unwrap_or(&photo.path)
+                .to_string_lossy()
+                .to_string();
+            sidecar.unstacked_keys.insert(rel_key);
+        }
+    }
+    sidecar.save(folder)
+}
+
+pub fn apply_unstacked_splits(
+    folder: &Path,
+    photos: &mut [PhotoItem],
+    stacks: Vec<crate::PhotoStack>,
+) -> Vec<crate::PhotoStack> {
+    let sidecar = AlbumSidecar::load(folder);
+    if sidecar.unstacked_keys.is_empty() {
+        return stacks;
+    }
+    let mut out = Vec::with_capacity(stacks.len());
+    for stack in stacks {
+        if stack.photo_indices.len() <= 1 {
+            let id = out.len();
+            if let Some(&p) = stack.photo_indices.first()
+                && let Some(item) = photos.get_mut(p)
+            {
+                item.stack_id = id;
+            }
+            out.push(crate::PhotoStack { id, ..stack });
+            continue;
+        }
+        let mut remaining = Vec::new();
+        let mut split_out = Vec::new();
+        for &p in &stack.photo_indices {
+            let key = photos
+                .get(p)
+                .map(|ph| {
+                    ph.path
+                        .strip_prefix(folder)
+                        .unwrap_or(&ph.path)
+                        .to_string_lossy()
+                        .to_string()
+                })
+                .unwrap_or_default();
+            if sidecar.unstacked_keys.contains(&key) {
+                split_out.push(p);
+            } else {
+                remaining.push(p);
+            }
+        }
+        if !remaining.is_empty() {
+            let id = out.len();
+            let best_idx = if remaining.contains(&stack.best_idx) {
+                stack.best_idx
+            } else {
+                remaining[0]
+            };
+            for &p in &remaining {
+                if let Some(item) = photos.get_mut(p) {
+                    item.stack_id = id;
+                }
+            }
+            out.push(crate::PhotoStack {
+                id,
+                photo_indices: remaining,
+                best_idx,
+            });
+        }
+        for p in split_out {
+            let id = out.len();
+            if let Some(item) = photos.get_mut(p) {
+                item.stack_id = id;
+            }
+            out.push(crate::PhotoStack {
+                id,
+                photo_indices: vec![p],
+                best_idx: p,
+            });
+        }
+    }
+    out
 }
 
 pub fn apply_cull_to_trash(folder: &Path, photos: &[PhotoItem]) -> Result<usize> {
